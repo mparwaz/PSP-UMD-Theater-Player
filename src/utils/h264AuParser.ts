@@ -362,6 +362,56 @@ export function buildAvcDecoderConfigRecord(
   return buf;
 }
 
+/**
+ * Ensures an AVCC-formatted H.264 Access Unit begins with length-prefixed SPS (NAL type 7)
+ * and PPS (NAL type 8) NAL units on IDR/sync keyframes so hardware decoders never stall
+ * across SourceBuffer evictions, seeks, or playback rate changes.
+ */
+export function ensureInBandSpsPps(
+  avccData: Uint8Array<ArrayBuffer>,
+  spsList: Uint8Array[],
+  ppsList: Uint8Array[],
+): Uint8Array<ArrayBuffer> {
+  if (avccData.byteLength < 5) return avccData;
+  const firstNalType = avccData[4] & 0x1f;
+  if (firstNalType === 7) return avccData;
+
+  const validSps = spsList.filter((s) => s.byteLength >= 4);
+  const validPps = ppsList.filter((p) => p.byteLength >= 2);
+  if (validSps.length === 0 || validPps.length === 0) return avccData;
+
+  let prefixBytes = 0;
+  for (const s of validSps) prefixBytes += 4 + s.byteLength;
+  for (const p of validPps) prefixBytes += 4 + p.byteLength;
+
+  const outBuf = new ArrayBuffer(prefixBytes + avccData.byteLength);
+  const out = new Uint8Array(outBuf);
+  let w = 0;
+
+  for (const s of validSps) {
+    const len = s.byteLength;
+    out[w++] = (len >>> 24) & 0xff;
+    out[w++] = (len >>> 16) & 0xff;
+    out[w++] = (len >>> 8) & 0xff;
+    out[w++] = len & 0xff;
+    out.set(s, w);
+    w += len;
+  }
+
+  for (const p of validPps) {
+    const len = p.byteLength;
+    out[w++] = (len >>> 24) & 0xff;
+    out[w++] = (len >>> 16) & 0xff;
+    out[w++] = (len >>> 8) & 0xff;
+    out[w++] = len & 0xff;
+    out.set(p, w);
+    w += len;
+  }
+
+  out.set(avccData, w);
+  return out;
+}
+
 function uint8Equals(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
   for (let i = 0; i < a.byteLength; i++) {
@@ -724,8 +774,12 @@ export class AnnexBToAccessUnitStream {
       this.insertDecodePoolPts(pts90k);
     }
 
+    const finalAvcc = isIdr
+      ? ensureInBandSpsPps(avcc, this.spsList, this.ppsList)
+      : avcc;
+
     return {
-      avccData: avcc,
+      avccData: finalAvcc,
       spsList: this.spsList,
       ppsList: this.ppsList,
       pesPts90k: pts90k,

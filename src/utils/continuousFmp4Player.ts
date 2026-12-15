@@ -10,6 +10,7 @@ import {
 import type {IsoFileEntry} from './isoReader';
 import {
   buildAvcDecoderConfigRecord,
+  ensureInBandSpsPps,
   type H264AccessUnit,
   type H264SpsInfo,
 } from './h264AuParser';
@@ -201,11 +202,21 @@ interface FragmentSampleInput {
   isSync: boolean;
 }
 
+const MAX_CTS_OFFSET_90K = 90000;
+
+function clampCtsOffset90k(ctsOffset: number): number {
+  const rounded = Math.round(ctsOffset);
+  if (rounded < -MAX_CTS_OFFSET_90K) return -MAX_CTS_OFFSET_90K;
+  if (rounded > MAX_CTS_OFFSET_90K) return MAX_CTS_OFFSET_90K;
+  return rounded;
+}
+
 function serializeMediaFragment(
   iso: ISOFile,
   trackId: number,
   samples: FragmentSampleInput[],
   includeCtts: boolean,
+  lockedBaseDecodeTime?: number,
 ): Uint8Array {
   if (samples.length === 0) return new Uint8Array(0);
 
@@ -214,11 +225,22 @@ function serializeMediaFragment(
   const timescale = trak.mdia.mdhd.timescale;
 
   let minCtsDelta = 0;
+  let hasNegativeCts = false;
   let totalPayloadBytes = 0;
+  let dtsCursor = lockedBaseDecodeTime ?? Math.max(0, Math.round(samples[0].dts));
+
   const mp4Samples: Sample[] = samples.map((s, idx) => {
     totalPayloadBytes += s.data.byteLength;
-    const ctsDelta = s.cts - s.dts;
+    const sampleDuration = Math.max(1, Math.round(s.duration));
+    const sampleDts = lockedBaseDecodeTime !== undefined ? dtsCursor : s.dts;
+    const rawCtsDelta = s.cts - sampleDts;
+    const ctsDelta = includeCtts ? clampCtsOffset90k(rawCtsDelta) : 0;
+    const sampleCts = includeCtts ? sampleDts + ctsDelta : sampleDts;
+    if (s.cts < sampleDts || ctsDelta < 0) {
+      hasNegativeCts = true;
+    }
     if (ctsDelta < minCtsDelta) minCtsDelta = ctsDelta;
+    dtsCursor += sampleDuration;
     return {
       number: idx,
       track_id: trackId,
@@ -228,9 +250,9 @@ function serializeMediaFragment(
       data: s.data,
       size: s.data.byteLength,
       alreadyRead: s.data.byteLength,
-      duration: s.duration,
-      cts: s.cts,
-      dts: s.dts,
+      duration: sampleDuration,
+      cts: sampleCts,
+      dts: sampleDts,
       is_sync: s.isSync,
       is_leading: 0,
       depends_on: s.isSync ? 2 : 1,
@@ -242,10 +264,18 @@ function serializeMediaFragment(
   });
 
   const moof = iso.createMoof(mp4Samples);
+  if (lockedBaseDecodeTime !== undefined) {
+    moof.trafs[0].tfdt.baseMediaDecodeTime = lockedBaseDecodeTime;
+  }
   const trun = moof.trafs[0].truns[0];
   if (includeCtts) {
-    // Version 1 trun supports signed 32-bit composition offsets if cts < dts
-    trun.version = minCtsDelta < 0 ? 1 : 0;
+    // Version 1 trun supports signed 32-bit composition offsets if any cts < dts
+    trun.version = hasNegativeCts || minCtsDelta < 0 ? 1 : 0;
+    for (let i = 0; i < trun.sample_composition_time_offset.length; i++) {
+      trun.sample_composition_time_offset[i] = clampCtsOffset90k(
+        trun.sample_composition_time_offset[i],
+      );
+    }
   } else {
     // Audio frames have CTS === DTS; strip ctts offset table from trun cleanly
     trun.flags &= ~2048;
@@ -344,16 +374,33 @@ function buildMp4Samples(
   iso: ISOFile,
   trackId: number,
   samples: FragmentSampleInput[],
-): {mp4Samples: Sample[]; payloadBytes: number; minCtsDelta: number} {
+  lockedBaseDecodeTime?: number,
+): {
+  mp4Samples: Sample[];
+  payloadBytes: number;
+  minCtsDelta: number;
+  hasNegativeCts: boolean;
+} {
   const trak = iso.getTrackById(trackId);
   const description = trak.mdia.minf.stbl.stsd.entries[0];
   const timescale = trak.mdia.mdhd.timescale;
   let minCtsDelta = 0;
+  let hasNegativeCts = false;
   let payloadBytes = 0;
+  let dtsCursor = lockedBaseDecodeTime ?? (samples[0] ? Math.max(0, Math.round(samples[0].dts)) : 0);
+
   const mp4Samples: Sample[] = samples.map((s, idx) => {
     payloadBytes += s.data.byteLength;
-    const ctsDelta = s.cts - s.dts;
+    const sampleDuration = Math.max(1, Math.round(s.duration));
+    const sampleDts = lockedBaseDecodeTime !== undefined ? dtsCursor : s.dts;
+    const rawCtsDelta = s.cts - sampleDts;
+    const ctsDelta = trackId === 1 ? clampCtsOffset90k(rawCtsDelta) : Math.round(rawCtsDelta);
+    const sampleCts = sampleDts + ctsDelta;
+    if (s.cts < sampleDts || ctsDelta < 0) {
+      hasNegativeCts = true;
+    }
     if (ctsDelta < minCtsDelta) minCtsDelta = ctsDelta;
+    dtsCursor += sampleDuration;
     return {
       number: idx,
       track_id: trackId,
@@ -363,9 +410,9 @@ function buildMp4Samples(
       data: s.data,
       size: s.data.byteLength,
       alreadyRead: s.data.byteLength,
-      duration: s.duration,
-      cts: s.cts,
-      dts: s.dts,
+      duration: sampleDuration,
+      cts: sampleCts,
+      dts: sampleDts,
       is_sync: s.isSync,
       is_leading: 0,
       depends_on: s.isSync ? 2 : 1,
@@ -375,7 +422,7 @@ function buildMp4Samples(
       offset: 0,
     };
   });
-  return {mp4Samples, payloadBytes, minCtsDelta};
+  return {mp4Samples, payloadBytes, minCtsDelta, hasNegativeCts};
 }
 
 /**
@@ -386,29 +433,38 @@ function serializeMuxedFragment(
   iso: ISOFile,
   videoSamples: FragmentSampleInput[],
   audioSamples: FragmentSampleInput[],
+  lockedVideoBaseDecodeTime?: number,
 ): Uint8Array {
   const hasV = videoSamples.length > 0;
   const hasA = audioSamples.length > 0;
   if (!hasV && !hasA) return new Uint8Array(0);
 
   if (!hasA) {
-    return serializeMediaFragment(iso, 1, videoSamples, true);
+    return serializeMediaFragment(iso, 1, videoSamples, true, lockedVideoBaseDecodeTime);
   }
   if (!hasV) {
     return serializeMediaFragment(iso, 2, audioSamples, false);
   }
 
-  const vBuilt = buildMp4Samples(iso, 1, videoSamples);
+  const vBuilt = buildMp4Samples(iso, 1, videoSamples, lockedVideoBaseDecodeTime);
   const aBuilt = buildMp4Samples(iso, 2, audioSamples);
 
   const moofV = iso.createMoof(vBuilt.mp4Samples);
+  if (lockedVideoBaseDecodeTime !== undefined) {
+    moofV.trafs[0].tfdt.baseMediaDecodeTime = lockedVideoBaseDecodeTime;
+  }
   const seqNum = moofV.mfhd.sequence_number;
   const moofA = iso.createMoof(aBuilt.mp4Samples);
   // Keep mfhd sequence numbering strictly monotonic without double-incrementing
   iso.nextMoofNumber = seqNum;
 
   const trunV = moofV.trafs[0].truns[0];
-  trunV.version = vBuilt.minCtsDelta < 0 ? 1 : 0;
+  trunV.version = vBuilt.hasNegativeCts || vBuilt.minCtsDelta < 0 ? 1 : 0;
+  for (let i = 0; i < trunV.sample_composition_time_offset.length; i++) {
+    trunV.sample_composition_time_offset[i] = clampCtsOffset90k(
+      trunV.sample_composition_time_offset[i],
+    );
+  }
 
   const trafA = moofA.trafs[0];
   const trunA = trafA.truns[0];
@@ -1016,17 +1072,28 @@ export class ContinuousFmp4Player {
       if (diff < minPtsMinusDts) minPtsMinusDts = diff;
     }
     const videoPtsShift90k = minPtsMinusDts < 0 ? -minPtsMinusDts : 0;
+    // Track 1 (avc1, 90 kHz) cumulative duration cursor so every moof tfdt locks seamlessly
+    // without a 1-tick gap or overlap across chunk boundaries
+    let track1CumulativeDts90k = 0;
 
     const toVideoSample = (au: H264AccessUnit, forceSync = false): FragmentSampleInput => {
+      const isSync = forceSync || au.isIdr;
+      const sampleData = isSync
+        ? ensureInBandSpsPps(
+            au.avccData,
+            au.spsList.length > 0 ? au.spsList : latestSpsList,
+            au.ppsList.length > 0 ? au.ppsList : latestPpsList,
+          )
+        : au.avccData;
       const dts = Math.max(0, au.dts90k - videoOriginDts90k);
       // Preserve signed CTS offsets (trun.version = 1) even if deeper B-frames appear later in the film
       const cts = Math.max(0, au.pts90k + videoPtsShift90k - videoOriginDts90k);
       return {
-        data: au.avccData,
-        duration: Math.max(1, au.duration90k),
+        data: sampleData,
+        duration: Math.max(1, Math.round(au.duration90k)),
         dts,
         cts,
-        isSync: forceSync || au.isIdr,
+        isSync,
       };
     };
 
@@ -1212,10 +1279,15 @@ export class ContinuousFmp4Player {
     if (this.aborted || ms.readyState !== 'open') return;
 
     const firstVideoSamples = startupAus.map((au, i) => toVideoSample(au, i === 0));
+    const firstVideoBaseDts90k = track1CumulativeDts90k;
+    for (const vs of firstVideoSamples) {
+      track1CumulativeDts90k += vs.duration;
+    }
     const firstMuxedFrag = serializeMuxedFragment(
       muxedInit.iso,
       firstVideoSamples,
       hasAudioTrack ? startupAudioSamples : [],
+      firstVideoBaseDts90k,
     );
     await this.appendChunkWithQuotaRecovery(sb, firstMuxedFrag, video);
     if (this.aborted || ms.readyState !== 'open') return;
@@ -1288,7 +1360,16 @@ export class ContinuousFmp4Player {
       }
 
       if (vSamples.length > 0 || aSamples.length > 0) {
-        const frag = serializeMuxedFragment(muxedInit.iso, vSamples, aSamples);
+        const chunkVideoBaseDts90k = track1CumulativeDts90k;
+        for (const vs of vSamples) {
+          track1CumulativeDts90k += vs.duration;
+        }
+        const frag = serializeMuxedFragment(
+          muxedInit.iso,
+          vSamples,
+          aSamples,
+          vSamples.length > 0 ? chunkVideoBaseDts90k : undefined,
+        );
         await this.appendChunkWithQuotaRecovery(sb, frag, video);
       }
 
@@ -1381,9 +1462,9 @@ export class ContinuousFmp4Player {
     });
   }
 
-  private appendChunk(sb: SourceBuffer, data: Uint8Array): Promise<void> {
-    if (data.byteLength === 0) return Promise.resolve();
-    return new Promise((resolve, reject) => {
+  private async appendChunk(sb: SourceBuffer, data: Uint8Array): Promise<void> {
+    if (data.byteLength === 0) return;
+    await new Promise<void>((resolve, reject) => {
       if (this.aborted) {
         resolve();
         return;
@@ -1410,6 +1491,9 @@ export class ContinuousFmp4Player {
         reject(err);
       }
     });
+    // Cooperative main-thread yield after SourceBuffer updateend so the browser compositor
+    // paints decoded video frames before the next 1.5 MB .MPS slice is parsed
+    await new Promise<void>((r) => setTimeout(r, 0));
   }
 
   public dispose(video?: HTMLVideoElement | null): void {

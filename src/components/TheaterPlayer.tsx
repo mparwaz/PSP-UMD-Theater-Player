@@ -245,6 +245,77 @@ export function TheaterPlayer({
     }
   }, [speed]);
 
+  // Lightweight non-blocking video stall recovery watchdog:
+  // If audio / currentTime advances while totalVideoFrames stays frozen for > 750ms,
+  // step past any buffered micro-gap or nudge currentTime to flush the stalled VideoDecoder.
+  useEffect(() => {
+    if (streamError) return;
+    let lastFrames = videoRef.current?.getVideoPlaybackQuality?.()?.totalVideoFrames ?? 0;
+    let lastTime = videoRef.current?.currentTime ?? 0;
+    let lastFrameAdvanceAt = performance.now();
+    let lastRecoveryAt = 0;
+
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.paused || video.ended || video.readyState < 2) {
+        lastFrameAdvanceAt = performance.now();
+        lastTime = video?.currentTime ?? 0;
+        if (video?.getVideoPlaybackQuality) {
+          lastFrames = video.getVideoPlaybackQuality().totalVideoFrames;
+        }
+        return;
+      }
+
+      const now = performance.now();
+      const quality =
+        typeof video.getVideoPlaybackQuality === 'function'
+          ? video.getVideoPlaybackQuality()
+          : null;
+      if (!quality) return;
+
+      const curFrames = quality.totalVideoFrames;
+      const curTime = video.currentTime;
+
+      if (curFrames > lastFrames) {
+        lastFrames = curFrames;
+        lastTime = curTime;
+        lastFrameAdvanceAt = now;
+        return;
+      }
+
+      // Only trigger when time is actively advancing (audio playing) while video frame count is frozen
+      if (curTime > lastTime + 0.05) {
+        if (now - lastFrameAdvanceAt > 750 && now - lastRecoveryAt > 1200) {
+          lastRecoveryAt = now;
+          lastFrameAdvanceAt = now;
+          let jumpedGap = false;
+          for (let i = 0; i < video.buffered.length; i++) {
+            const bStart = video.buffered.start(i);
+            const bEnd = video.buffered.end(i);
+            if (bStart > curTime && bStart - curTime < 2.5 && bStart + 0.01 < bEnd) {
+              video.currentTime = bStart + 0.01;
+              jumpedGap = true;
+              break;
+            }
+          }
+          if (!jumpedGap) {
+            video.currentTime = curTime + 0.001;
+          }
+          if (!video.paused) {
+            void video.play().catch(() => {});
+          }
+        }
+      } else {
+        lastTime = curTime;
+        lastFrameAdvanceAt = now;
+      }
+    }, 250);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [streamError]);
+
   const showTransientBanner = useCallback((label: string) => {
     setSpeedBanner(label);
     window.setTimeout(() => {
