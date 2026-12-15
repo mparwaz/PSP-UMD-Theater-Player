@@ -1,0 +1,1199 @@
+import {FFmpeg} from '@ffmpeg/ffmpeg';
+import {
+  BoxParser,
+  DataStream,
+  createFile,
+  type ISOFile,
+  type MP4BoxBuffer,
+  type Sample,
+} from 'mp4box';
+import type {IsoFileEntry} from './isoReader';
+import {
+  buildAvcDecoderConfigRecord,
+  type H264AccessUnit,
+  type H264SpsInfo,
+} from './h264AuParser';
+import {
+  ContinuousPsmfReader,
+  createContinuousPsmfReader,
+  inspectPsmfFile,
+  type PsmfHeaderInfo,
+} from './psmfDemuxer';
+import type {ClpAudioStreamInfo, ClpSubtitleStreamInfo} from './umdParser';
+
+function createBoxAvcC(
+  spsList: Uint8Array[],
+  ppsList: Uint8Array[],
+  spsInfo: H264SpsInfo | null,
+): InstanceType<typeof BoxParser.box.avcC> {
+  const validSps = spsList.filter((s) => s.byteLength >= 4).slice(0, 31);
+  const validPps = ppsList.filter((p) => p.byteLength >= 2).slice(0, 255);
+  const rawRecord = new Uint8Array(buildAvcDecoderConfigRecord(validSps, validPps, spsInfo));
+
+  const avcC = new BoxParser.box.avcC(rawRecord.byteLength);
+  avcC.configurationVersion = rawRecord[0];
+  avcC.AVCProfileIndication = rawRecord[1];
+  avcC.profile_compatibility = rawRecord[2];
+  avcC.AVCLevelIndication = rawRecord[3];
+  avcC.lengthSizeMinusOne = 3;
+  avcC.nb_SPS_nalus = validSps.length;
+  avcC.SPS = Object.assign(
+    validSps.map((d) => ({length: d.byteLength, data: d})),
+    {toString: () => 'SPS'},
+  );
+  avcC.nb_PPS_nalus = validPps.length;
+  avcC.PPS = Object.assign(
+    validPps.map((d) => ({length: d.byteLength, data: d})),
+    {toString: () => 'PPS'},
+  );
+  if (rawRecord.byteLength > 7 + validSps.reduce((a, b) => a + 2 + b.byteLength, 0) + validPps.reduce((a, b) => a + 2 + b.byteLength, 0)) {
+    const extOffset =
+      7 +
+      validSps.reduce((a, b) => a + 2 + b.byteLength, 0) +
+      validPps.reduce((a, b) => a + 2 + b.byteLength, 0);
+    avcC.ext = rawRecord.slice(extOffset);
+  }
+  return avcC;
+}
+
+function encodeDescriptorSize(len: number): Uint8Array {
+  if (len < 128) return new Uint8Array([len]);
+  if (len < 16384) return new Uint8Array([((len >> 7) & 0x7f) | 0x80, len & 0x7f]);
+  return new Uint8Array([
+    ((len >> 14) & 0x7f) | 0x80,
+    ((len >> 7) & 0x7f) | 0x80,
+    len & 0x7f,
+  ]);
+}
+
+function buildEsdsPayload(audioSpecificConfig: Uint8Array, bitrate = 192000): Uint8Array {
+  const ascLenBytes = encodeDescriptorSize(audioSpecificConfig.byteLength);
+  const decSpecificLen = 1 + ascLenBytes.byteLength + audioSpecificConfig.byteLength;
+
+  const dcdInnerLen = 13 + decSpecificLen;
+  const dcdLenBytes = encodeDescriptorSize(dcdInnerLen);
+  const dcdTotalLen = 1 + dcdLenBytes.byteLength + dcdInnerLen;
+
+  const slTotalLen = 3; // 0x06, 0x01, 0x02
+  const esInnerLen = 3 + dcdTotalLen + slTotalLen;
+  const esLenBytes = encodeDescriptorSize(esInnerLen);
+
+  const out = new Uint8Array(1 + esLenBytes.byteLength + esInnerLen);
+  let o = 0;
+
+  // ES_Descriptor (tag 0x03)
+  out[o++] = 0x03;
+  out.set(esLenBytes, o);
+  o += esLenBytes.byteLength;
+  out[o++] = 0x00; // ES_ID high
+  out[o++] = 0x01; // ES_ID low
+  out[o++] = 0x00; // flags
+
+  // DecoderConfigDescriptor (tag 0x04)
+  out[o++] = 0x04;
+  out.set(dcdLenBytes, o);
+  o += dcdLenBytes.byteLength;
+  out[o++] = 0x40; // Audio ISO/IEC 14496-3 (MPEG-4 Audio)
+  out[o++] = 0x15; // streamType AudioStream (0x05 << 2) | 0x01
+  out[o++] = 0x00; // bufferSizeDB (24-bit)
+  out[o++] = 0x18;
+  out[o++] = 0x00;
+  // maxBitrate
+  out[o++] = (bitrate >>> 24) & 0xff;
+  out[o++] = (bitrate >>> 16) & 0xff;
+  out[o++] = (bitrate >>> 8) & 0xff;
+  out[o++] = bitrate & 0xff;
+  // avgBitrate
+  out[o++] = (bitrate >>> 24) & 0xff;
+  out[o++] = (bitrate >>> 16) & 0xff;
+  out[o++] = (bitrate >>> 8) & 0xff;
+  out[o++] = bitrate & 0xff;
+
+  // DecoderSpecificInfo (tag 0x05)
+  out[o++] = 0x05;
+  out.set(ascLenBytes, o);
+  o += ascLenBytes.byteLength;
+  out.set(audioSpecificConfig, o);
+  o += audioSpecificConfig.byteLength;
+
+  // SLConfigDescriptor (tag 0x06)
+  out[o++] = 0x06;
+  out[o++] = 0x01;
+  out[o++] = 0x02;
+
+  return out;
+}
+
+function createVideoInitSegment(
+  spsList: Uint8Array[],
+  ppsList: Uint8Array[],
+  spsInfo: H264SpsInfo | null,
+  defaultStep90k: number,
+): {iso: ISOFile; initBytes: Uint8Array} {
+  const iso = createFile();
+  iso.init({
+    brands: ['isom', 'iso6', 'mp41'],
+    timescale: 90000,
+    duration: 0,
+  });
+
+  const avcC = createBoxAvcC(spsList, ppsList, spsInfo);
+  iso.addTrack({
+    id: 1,
+    width: spsInfo?.width ?? 720,
+    height: spsInfo?.height ?? 480,
+    timescale: 90000,
+    type: 'avc1',
+    hdlr: 'vide',
+    name: 'PSP UMD Video H.264',
+    default_sample_duration: Math.max(1, Math.round(defaultStep90k)),
+    description_boxes: [avcC],
+  });
+
+  const ds = new DataStream();
+  iso.ftyp.write(ds);
+  iso.moov.write(ds);
+  return {iso, initBytes: new Uint8Array(ds.buffer)};
+}
+
+function createAudioInitSegment(
+  audioSpecificConfig: Uint8Array,
+  sampleRate: number,
+  channels = 2,
+): {iso: ISOFile; initBytes: Uint8Array} {
+  const iso = createFile();
+  iso.init({
+    brands: ['isom', 'iso6', 'mp41'],
+    timescale: sampleRate,
+    duration: 0,
+  });
+
+  const esds = new BoxParser.box.esds();
+  esds.version = 0;
+  esds.flags = 0;
+  esds.data = buildEsdsPayload(audioSpecificConfig, 192000);
+
+  iso.addTrack({
+    id: 1,
+    timescale: sampleRate,
+    type: 'mp4a',
+    hdlr: 'soun',
+    name: 'PSP UMD Audio AAC',
+    channel_count: channels,
+    samplesize: 16,
+    samplerate: sampleRate,
+    default_sample_duration: 1024,
+    description_boxes: [esds],
+  });
+
+  const ds = new DataStream();
+  iso.ftyp.write(ds);
+  iso.moov.write(ds);
+  return {iso, initBytes: new Uint8Array(ds.buffer)};
+}
+
+interface FragmentSampleInput {
+  data: Uint8Array<ArrayBuffer>;
+  duration: number;
+  dts: number;
+  cts: number;
+  isSync: boolean;
+}
+
+function serializeMediaFragment(
+  iso: ISOFile,
+  trackId: number,
+  samples: FragmentSampleInput[],
+  includeCtts: boolean,
+): Uint8Array {
+  if (samples.length === 0) return new Uint8Array(0);
+
+  const trak = iso.getTrackById(trackId);
+  const description = trak.mdia.minf.stbl.stsd.entries[0];
+  const timescale = trak.mdia.mdhd.timescale;
+
+  let minCtsDelta = 0;
+  let totalPayloadBytes = 0;
+  const mp4Samples: Sample[] = samples.map((s, idx) => {
+    totalPayloadBytes += s.data.byteLength;
+    const ctsDelta = s.cts - s.dts;
+    if (ctsDelta < minCtsDelta) minCtsDelta = ctsDelta;
+    return {
+      number: idx,
+      track_id: trackId,
+      timescale,
+      description_index: 0,
+      description,
+      data: s.data,
+      size: s.data.byteLength,
+      alreadyRead: s.data.byteLength,
+      duration: s.duration,
+      cts: s.cts,
+      dts: s.dts,
+      is_sync: s.isSync,
+      is_leading: 0,
+      depends_on: s.isSync ? 2 : 1,
+      is_depended_on: 0,
+      has_redundancy: 0,
+      degradation_priority: 0,
+      offset: 0,
+    };
+  });
+
+  const moof = iso.createMoof(mp4Samples);
+  const trun = moof.trafs[0].truns[0];
+  if (includeCtts) {
+    // Version 1 trun supports signed 32-bit composition offsets if cts < dts
+    trun.version = minCtsDelta < 0 ? 1 : 0;
+  } else {
+    // Audio frames have CTS === DTS; strip ctts offset table from trun cleanly
+    trun.flags &= ~2048;
+    trun.sample_composition_time_offset = [];
+  }
+
+  const ds = new DataStream();
+  moof.write(ds);
+  const moofSize = moof.size;
+  trun.data_offset = moofSize + 8;
+  ds.adjustUint32(trun.data_offset_position, trun.data_offset);
+  const moofBytes = new Uint8Array(ds.buffer, 0, ds.getPosition());
+
+  const out = new Uint8Array(moofBytes.byteLength + 8 + totalPayloadBytes);
+  out.set(moofBytes, 0);
+  const mdatPos = moofBytes.byteLength;
+  const mdatSize = 8 + totalPayloadBytes;
+  out[mdatPos] = (mdatSize >>> 24) & 0xff;
+  out[mdatPos + 1] = (mdatSize >>> 16) & 0xff;
+  out[mdatPos + 2] = (mdatSize >>> 8) & 0xff;
+  out[mdatPos + 3] = mdatSize & 0xff;
+  out[mdatPos + 4] = 0x6d; // 'm'
+  out[mdatPos + 5] = 0x64; // 'd'
+  out[mdatPos + 6] = 0x61; // 'a'
+  out[mdatPos + 7] = 0x74; // 't'
+
+  let cursor = mdatPos + 8;
+  for (const s of samples) {
+    out.set(s.data, cursor);
+    cursor += s.data.byteLength;
+  }
+  return out;
+}
+
+interface DecodedAacBlock {
+  samples: Array<{data: Uint8Array<ArrayBuffer>; duration: number}>;
+  audioSpecificConfig: Uint8Array;
+}
+
+/**
+ * Decodes continuous ATRAC3+ EA3 frames to stereo 16-bit PCM via audio-only FFmpeg WASM.
+ * Uses ~25ms per 8s audio block and never freezes on multi-megabyte video muxing.
+ */
+async function decodeEa3ToStereoPcm(
+  ffmpeg: FFmpeg,
+  ea3Bytes: Uint8Array,
+  sampleRate: number,
+  runSerializedFfmpeg: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<Uint8Array> {
+  return runSerializedFfmpeg(async () => {
+    const tag = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const ea3Name = `aud_${tag}.ea3`;
+    const pcmName = `aud_${tag}.pcm`;
+    try {
+      await ffmpeg.writeFile(ea3Name, ea3Bytes);
+      const code = await ffmpeg.exec([
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'oma',
+        '-i',
+        ea3Name,
+        '-ac',
+        '2',
+        '-ar',
+        String(sampleRate),
+        '-f',
+        's16le',
+        pcmName,
+      ]);
+      if (code !== 0) return new Uint8Array(0);
+      const raw = await ffmpeg.readFile(pcmName);
+      return raw instanceof Uint8Array ? new Uint8Array(raw) : new Uint8Array(0);
+    } finally {
+      await ffmpeg.deleteFile(ea3Name).catch(() => {});
+      await ffmpeg.deleteFile(pcmName).catch(() => {});
+    }
+  });
+}
+
+/**
+ * Fallback AAC encoder via FFmpeg + MP4Box sample extraction when WebCodecs AudioEncoder is unavailable.
+ */
+async function encodePcmViaFfmpegMp4Box(
+  ffmpeg: FFmpeg,
+  pcmBytes: Uint8Array,
+  sampleRate: number,
+  runSerializedFfmpeg: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<DecodedAacBlock | null> {
+  const mp4Bytes = await runSerializedFfmpeg(async () => {
+    const tag = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const pcmName = `enc_${tag}.pcm`;
+    const outName = `enc_${tag}.mp4`;
+    try {
+      await ffmpeg.writeFile(pcmName, pcmBytes);
+      const code = await ffmpeg.exec([
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        's16le',
+        '-ar',
+        String(sampleRate),
+        '-ac',
+        '2',
+        '-i',
+        pcmName,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
+        outName,
+      ]);
+      if (code !== 0) return null;
+      const raw = await ffmpeg.readFile(outName);
+      return raw instanceof Uint8Array ? new Uint8Array(raw) : null;
+    } finally {
+      await ffmpeg.deleteFile(pcmName).catch(() => {});
+      await ffmpeg.deleteFile(outName).catch(() => {});
+    }
+  });
+
+  if (!mp4Bytes || mp4Bytes.byteLength < 64) return null;
+
+  return new Promise<DecodedAacBlock | null>((resolve) => {
+    const parser = createFile();
+    const extracted: Array<{data: Uint8Array<ArrayBuffer>; duration: number}> = [];
+    let asc: Uint8Array | null = null;
+
+    parser.onReady = (info) => {
+      const track = info.audioTracks[0];
+      if (!track) {
+        resolve(null);
+        return;
+      }
+      const trak = parser.getTrackById(track.id);
+      const mp4a = trak?.mdia?.minf?.stbl?.stsd?.entries?.[0] as
+        | {esds?: {esd?: {descs?: Array<{descs?: Array<{data?: Uint8Array}>; data?: Uint8Array}>}}}
+        | undefined;
+      // Extract AudioSpecificConfig (DecoderSpecificInfo tag 5)
+      const dcd = mp4a?.esds?.esd?.descs?.find((d) => d.descs && d.descs.length > 0);
+      const dsi = dcd?.descs?.[0]?.data;
+      if (dsi && dsi.byteLength >= 2) {
+        asc = new Uint8Array(dsi);
+      }
+      parser.setExtractionOptions(track.id, undefined, {nbSamples: 1024});
+      parser.start();
+    };
+
+    parser.onSamples = (_id, _user, samples) => {
+      for (const s of samples) {
+        if (!s.data) continue;
+        const copy = new Uint8Array(new ArrayBuffer(s.data.byteLength));
+        copy.set(s.data);
+        extracted.push({data: copy, duration: s.duration || 1024});
+      }
+    };
+
+    parser.onError = () => resolve(null);
+
+    const ab = new ArrayBuffer(mp4Bytes.byteLength);
+    new Uint8Array(ab).set(mp4Bytes);
+    const mp4Buf = Object.assign(ab, {fileStart: 0}) as MP4BoxBuffer;
+    parser.appendBuffer(mp4Buf);
+    parser.flush();
+
+    if (extracted.length === 0) {
+      resolve(null);
+      return;
+    }
+    const fallbackAsc = asc ?? new Uint8Array(sampleRate === 48000 ? [0x11, 0x90] : [0x12, 0x10]);
+    resolve({samples: extracted, audioSpecificConfig: fallbackAsc});
+  });
+}
+
+class PersistentAacPipeline {
+  private readonly sampleRate: number;
+  private encoder: AudioEncoder | null = null;
+  private useWebCodecs = false;
+  private webCodecsInitChecked = false;
+  private pendingEncoded: Array<{data: Uint8Array<ArrayBuffer>; duration: number}> = [];
+  private pcmRemainder: Uint8Array = new Uint8Array(0);
+  private ascBytes: Uint8Array | null = null;
+  private pcmFrameCursor = 0;
+  private encoderFailed = false;
+  private isFfmpegFirstBlock = true;
+  private drainWaiters: Array<() => void> = [];
+  private readonly runSerializedFfmpeg: <T>(fn: () => Promise<T>) => Promise<T>;
+  private readonly ffmpeg: FFmpeg;
+
+  constructor(
+    ffmpeg: FFmpeg,
+    sampleRate: number,
+    runSerializedFfmpeg: <T>(fn: () => Promise<T>) => Promise<T>,
+  ) {
+    this.ffmpeg = ffmpeg;
+    this.sampleRate = sampleRate;
+    this.runSerializedFfmpeg = runSerializedFfmpeg;
+  }
+
+  public get audioSpecificConfig(): Uint8Array | null {
+    return this.ascBytes;
+  }
+
+  public async encodePcm(
+    pcmBytes: Uint8Array,
+    flushAtEof = false,
+  ): Promise<Array<{data: Uint8Array<ArrayBuffer>; duration: number}>> {
+    let combined = pcmBytes;
+    if (this.pcmRemainder.byteLength > 0) {
+      const merged = new Uint8Array(this.pcmRemainder.byteLength + pcmBytes.byteLength);
+      merged.set(this.pcmRemainder, 0);
+      merged.set(pcmBytes, this.pcmRemainder.byteLength);
+      combined = merged;
+      this.pcmRemainder = new Uint8Array(0);
+    }
+
+    if (combined.byteLength < 4 && !flushAtEof) {
+      if (combined.byteLength > 0) this.pcmRemainder = combined;
+      return [];
+    }
+
+    if (!this.webCodecsInitChecked) {
+      this.webCodecsInitChecked = true;
+      if (typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined') {
+        try {
+          const check = await AudioEncoder.isConfigSupported({
+            codec: 'mp4a.40.2',
+            sampleRate: this.sampleRate,
+            numberOfChannels: 2,
+            bitrate: 192000,
+          });
+          if (check.supported) {
+            this.initWebCodecsEncoder();
+            this.useWebCodecs = true;
+          }
+        } catch {
+          this.useWebCodecs = false;
+        }
+      }
+    }
+
+    if (this.useWebCodecs && this.encoder && !this.encoderFailed) {
+      try {
+        const frameStride = 4; // 2 channels * 2 bytes (s16)
+        const totalFrames = Math.floor(combined.byteLength / frameStride);
+        const alignedFrames = flushAtEof ? totalFrames : totalFrames - (totalFrames % 1024);
+
+        if (!flushAtEof && totalFrames > alignedFrames) {
+          this.pcmRemainder = combined.slice(alignedFrames * frameStride);
+        }
+
+        const batchFrames = 4096;
+        for (let off = 0; off < alignedFrames; off += batchFrames) {
+          const count = Math.min(batchFrames, alignedFrames - off);
+          const byteStart = off * frameStride;
+          const copy = new Int16Array(count * 2);
+          copy.set(new Int16Array(combined.buffer, combined.byteOffset + byteStart, count * 2));
+          const timestampUs = Math.round((this.pcmFrameCursor * 1_000_000) / this.sampleRate);
+          const ad = new AudioData({
+            format: 's16',
+            sampleRate: this.sampleRate,
+            numberOfFrames: count,
+            numberOfChannels: 2,
+            timestamp: timestampUs,
+            data: copy,
+          });
+          this.encoder.encode(ad);
+          ad.close();
+          this.pcmFrameCursor += count;
+        }
+
+        if (flushAtEof) {
+          await this.encoder.flush();
+        } else {
+          await this.waitForWebCodecsDrain();
+        }
+
+        if (!this.encoderFailed) {
+          return this.pendingEncoded.splice(0, this.pendingEncoded.length);
+        }
+      } catch {
+        this.encoderFailed = true;
+        this.useWebCodecs = false;
+      }
+    }
+
+    // Fallback: encode stereo s16le PCM to AAC via FFmpeg and extract samples via MP4Box
+    const block = await encodePcmViaFfmpegMp4Box(
+      this.ffmpeg,
+      combined,
+      this.sampleRate,
+      this.runSerializedFfmpeg,
+    );
+    if (!block) return [];
+    if (!this.ascBytes) {
+      this.ascBytes = block.audioSpecificConfig;
+    }
+    if (!this.isFfmpegFirstBlock && block.samples.length > 1) {
+      block.samples.shift();
+    }
+    this.isFfmpegFirstBlock = false;
+    return block.samples;
+  }
+
+  public async flush(): Promise<Array<{data: Uint8Array<ArrayBuffer>; duration: number}>> {
+    if (this.pcmRemainder.byteLength >= 4 || (this.useWebCodecs && this.encoder && !this.encoderFailed)) {
+      return this.encodePcm(new Uint8Array(0), true);
+    }
+    return [];
+  }
+
+  public dispose(): void {
+    const waiters = this.drainWaiters.splice(0, this.drainWaiters.length);
+    for (const w of waiters) w();
+
+    if (this.encoder) {
+      try {
+        if (this.encoder.state !== 'closed') {
+          this.encoder.close();
+        }
+      } catch {
+        // Ignore close error
+      }
+      this.encoder = null;
+    }
+    this.pendingEncoded = [];
+    this.pcmRemainder = new Uint8Array(0);
+  }
+
+  private waitForWebCodecsDrain(): Promise<void> {
+    if (!this.encoder || this.encoder.encodeQueueSize === 0) {
+      return new Promise((r) => setTimeout(r, 2));
+    }
+    return new Promise((resolve) => {
+      const done = () => resolve();
+      this.drainWaiters.push(done);
+      setTimeout(done, 80);
+    });
+  }
+
+  private initWebCodecsEncoder(): void {
+    const encoder = new AudioEncoder({
+      output: (chunk, metadata) => {
+        if (!this.ascBytes && metadata?.decoderConfig?.description) {
+          const desc = metadata.decoderConfig.description;
+          this.ascBytes =
+            desc instanceof Uint8Array
+              ? new Uint8Array(desc)
+              : new Uint8Array(desc as ArrayBuffer);
+        }
+        const buf = new ArrayBuffer(chunk.byteLength);
+        chunk.copyTo(buf);
+        this.pendingEncoded.push({
+          data: new Uint8Array(buf),
+          duration: 1024,
+        });
+      },
+      error: () => {
+        this.encoderFailed = true;
+        const waiters = this.drainWaiters.splice(0, this.drainWaiters.length);
+        for (const w of waiters) w();
+      },
+    });
+    encoder.addEventListener('dequeue', () => {
+      if (encoder.encodeQueueSize === 0) {
+        const waiters = this.drainWaiters.splice(0, this.drainWaiters.length);
+        for (const w of waiters) w();
+      }
+    });
+    encoder.configure({
+      codec: 'mp4a.40.2',
+      sampleRate: this.sampleRate,
+      numberOfChannels: 2,
+      bitrate: 192000,
+    });
+    this.encoder = encoder;
+  }
+}
+
+export interface ContinuousPlaybackOptions {
+  video: HTMLVideoElement;
+  ffmpeg: FFmpeg;
+  file: File;
+  entry: IsoFileEntry;
+  startSec: number;
+  totalDurationSec: number;
+  audioOrderIndex: number;
+  clpAudioStreams?: ClpAudioStreamInfo[];
+  clpSubtitleStreams?: ClpSubtitleStreamInfo[];
+  cachedPsmfInfo?: PsmfHeaderInfo;
+  runSerializedFfmpeg: <T>(fn: () => Promise<T>) => Promise<T>;
+  onBufferingChange?: (buffering: boolean) => void;
+  onFirstFrameReady?: () => void;
+}
+
+/**
+ * Dual-SourceBuffer Continuous fMP4 Streaming Controller using MP4Box + stateful MPEG-PS demuxing:
+ * - Emits ONE single video `moov` and ONE single audio `moov` for the entire 2h20m playback
+ * - Never resets the H.264 decoder DPB or drops Open-GOP frames at chunk seams (eliminates macroblocks & 00:00:35 freezes)
+ * - Uses persistent AAC encoding and presentation-clock sample trimming for tight lip synchronization
+ */
+export class ContinuousFmp4Player {
+  private mediaSource: MediaSource | null = null;
+  private videoSb: SourceBuffer | null = null;
+  private audioSb: SourceBuffer | null = null;
+  private objectUrl: string | null = null;
+  private aborted = false;
+  private boundVideo: HTMLVideoElement | null = null;
+  private gapHandler: (() => void) | null = null;
+  private aacPipeline: PersistentAacPipeline | null = null;
+
+  public static isSupported(): boolean {
+    return (
+      typeof MediaSource !== 'undefined' &&
+      MediaSource.isTypeSupported('video/mp4; codecs="avc1.4D401E"') &&
+      MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')
+    );
+  }
+
+  public async play(options: ContinuousPlaybackOptions): Promise<void> {
+    const {video, ffmpeg, file, entry} = options;
+    this.dispose(video);
+    this.aborted = false;
+    options.onBufferingChange?.(true);
+
+    const psmfInfo =
+      options.cachedPsmfInfo ??
+      (await inspectPsmfFile(
+        file,
+        entry,
+        options.clpAudioStreams,
+        options.clpSubtitleStreams,
+      ));
+    if (this.aborted) return;
+
+    const ms = new MediaSource();
+    this.mediaSource = ms;
+    const msUrl = URL.createObjectURL(ms);
+    this.objectUrl = msUrl;
+    video.src = msUrl;
+
+    const sourceOpenPromise = new Promise<void>((resolve, reject) => {
+      const onOpen = () => {
+        ms.removeEventListener('sourceopen', onOpen);
+        ms.removeEventListener('error', onError);
+        resolve();
+      };
+      const onError = () => {
+        ms.removeEventListener('sourceopen', onOpen);
+        ms.removeEventListener('error', onError);
+        reject(new Error('MediaSource failed to open'));
+      };
+      ms.addEventListener('sourceopen', onOpen);
+      ms.addEventListener('error', onError);
+    });
+
+    const readerPromise: Promise<ContinuousPsmfReader> = createContinuousPsmfReader(
+      file,
+      entry,
+      psmfInfo,
+      {
+        startSec: options.startSec,
+        audioOrderIndex: options.audioOrderIndex,
+        totalDurationSec: options.totalDurationSec,
+      },
+    );
+
+    const [, reader] = await Promise.all([sourceOpenPromise, readerPromise]);
+    if (this.aborted || ms.readyState !== 'open') return;
+
+    // Buffer opening read chunks until we have SPS+PPS and initial Keyframe
+    const rawStartupAus: H264AccessUnit[] = [];
+    const pendingAudioBlocks: Array<{
+      ea3Bytes: Uint8Array;
+      frameCount: number;
+      firstPts90k: number | null;
+      sampleRate: number;
+    }> = [];
+    let latestSpsList: Uint8Array[] = [];
+    let latestPpsList: Uint8Array[] = [];
+    let latestSpsInfo: H264SpsInfo | null = null;
+    let detectedAudioSampleRate = 44100;
+    let eof = false;
+
+    for (let bootStep = 0; bootStep < 6 && !eof; bootStep++) {
+      const chunk = await reader.readNextChunk(bootStep === 0 ? 2 * 1024 * 1024 : 3 * 1024 * 1024);
+      if (this.aborted || ms.readyState !== 'open') return;
+
+      eof = chunk.eof;
+      if (chunk.spsList.length > 0) latestSpsList = chunk.spsList;
+      if (chunk.ppsList.length > 0) latestPpsList = chunk.ppsList;
+      if (chunk.spsInfo) latestSpsInfo = chunk.spsInfo;
+      if (chunk.audioEa3 && chunk.audioFrameCount > 0) {
+        detectedAudioSampleRate = chunk.audioSampleRate;
+        pendingAudioBlocks.push({
+          ea3Bytes: chunk.audioEa3,
+          frameCount: chunk.audioFrameCount,
+          firstPts90k: chunk.firstAudioPts90k,
+          sampleRate: chunk.audioSampleRate,
+        });
+      }
+      if (chunk.aus.length > 0) {
+        rawStartupAus.push(...chunk.aus);
+      }
+
+      const hasKey = rawStartupAus.some((a) => a.isIdr || (bootStep >= 2 && a.isIntra));
+      const hasEnoughStartupFrames = rawStartupAus.length >= 24;
+      if (latestSpsList.length > 0 && latestPpsList.length > 0 && hasKey && hasEnoughStartupFrames) {
+        break;
+      }
+    }
+
+    if (latestSpsList.length === 0 || latestPpsList.length === 0 || rawStartupAus.length === 0) {
+      throw new Error('Unable to initialize H.264 decoder configuration from UMD .MPS stream.');
+    }
+
+    // Anchor startup/seek cleanly on first IDR (or Open-GOP I-frame if stream omits IDR initially)
+    let keyIdx = rawStartupAus.findIndex((a) => a.isIdr);
+    if (keyIdx < 0) {
+      keyIdx = rawStartupAus.findIndex((a) => a.isIntra);
+    }
+    if (keyIdx < 0) keyIdx = 0;
+
+    const firstKeyAu = rawStartupAus[keyIdx];
+    const startupAus = rawStartupAus.slice(keyIdx).filter((au, idx) => {
+      if (idx === 0) return true;
+      // Drop leading Open-GOP RASL B-frames whose presentation timestamp precedes the I-frame
+      if (!firstKeyAu.isIdr && !au.isIdr && !au.isIntra && au.pts90k < firstKeyAu.pts90k) {
+        return false;
+      }
+      return true;
+    });
+
+    if (startupAus.length === 0) {
+      throw new Error('No decodable keyframe sequence found at requested UMD timestamp.');
+    }
+
+    const videoOriginDts90k = startupAus[0].dts90k;
+    let minPtsMinusDts = 0;
+    for (const au of startupAus) {
+      const diff = au.pts90k - au.dts90k;
+      if (diff < minPtsMinusDts) minPtsMinusDts = diff;
+    }
+    const videoPtsShift90k = minPtsMinusDts < 0 ? -minPtsMinusDts : 0;
+
+    // Initialize Video SourceBuffer ONCE
+    const avcCodec = latestSpsInfo?.codecString ?? 'avc1.4D401E';
+    const videoMimeCandidates = [
+      `video/mp4; codecs="${avcCodec}"`,
+      'video/mp4; codecs="avc1.4D401E"',
+      'video/mp4; codecs="avc1.640028"',
+      'video/mp4; codecs="avc1.42E01E"',
+    ];
+    const chosenVideoMime =
+      videoMimeCandidates.find((m) => MediaSource.isTypeSupported(m)) ?? videoMimeCandidates[0];
+    const vSb = ms.addSourceBuffer(chosenVideoMime);
+    vSb.mode = 'segments';
+    this.videoSb = vSb;
+
+    const videoInit = createVideoInitSegment(
+      latestSpsList,
+      latestPpsList,
+      latestSpsInfo,
+      startupAus[0].duration90k,
+    );
+    await this.appendChunk(vSb, videoInit.initBytes);
+    if (this.aborted || ms.readyState !== 'open') return;
+
+    const toVideoSample = (au: H264AccessUnit, forceSync = false): FragmentSampleInput => {
+      const dts = Math.max(0, au.dts90k - videoOriginDts90k);
+      const cts = Math.max(dts, au.pts90k + videoPtsShift90k - videoOriginDts90k);
+      return {
+        data: au.avccData,
+        duration: Math.max(1, au.duration90k),
+        dts,
+        cts,
+        isSync: forceSync || au.isIdr,
+      };
+    };
+
+    const firstVideoSamples = startupAus.map((au, i) => toVideoSample(au, i === 0));
+    const firstVideoFrag = serializeMediaFragment(videoInit.iso, 1, firstVideoSamples, true);
+    await this.appendChunk(vSb, firstVideoFrag);
+    if (this.aborted || ms.readyState !== 'open') return;
+
+    // Initialize Audio Pipeline & Audio SourceBuffer ONCE (if stream contains ATRAC3+ tracks)
+    const audioState: {
+      iso: ISOFile | null;
+      sb: SourceBuffer | null;
+      originPts90k: number | null;
+      sampleCursor: number;
+      firstSyncDone: boolean;
+      remainingInitialTrimBytes: number;
+      pipe: PersistentAacPipeline | null;
+    } = {
+      iso: null,
+      sb: null,
+      originPts90k: null,
+      sampleCursor: 0,
+      firstSyncDone: false,
+      remainingInitialTrimBytes: 0,
+      pipe: null,
+    };
+
+    const appendAacSamples = async (
+      aacSamples: Array<{data: Uint8Array<ArrayBuffer>; duration: number}>,
+      sampleRate: number,
+    ): Promise<void> => {
+      if (this.aborted || ms.readyState !== 'open' || aacSamples.length === 0) return;
+      if (!audioState.sb || !audioState.iso) {
+        const asc =
+          audioState.pipe?.audioSpecificConfig ??
+          new Uint8Array(sampleRate === 48000 ? [0x11, 0x90] : [0x12, 0x10]);
+        const created = createAudioInitSegment(asc, sampleRate, 2);
+        audioState.iso = created.iso;
+        const audioSb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+        audioSb.mode = 'segments';
+        this.audioSb = audioSb;
+        audioState.sb = audioSb;
+        await this.appendChunk(audioSb, created.initBytes);
+        if (this.aborted || ms.readyState !== 'open') return;
+      }
+
+      const fragInputs: FragmentSampleInput[] = aacSamples.map((s) => {
+        const dts = audioState.sampleCursor;
+        audioState.sampleCursor += s.duration;
+        return {
+          data: s.data,
+          duration: s.duration,
+          dts,
+          cts: dts,
+          isSync: true,
+        };
+      });
+      const audioFrag = serializeMediaFragment(audioState.iso, 1, fragInputs, false);
+      await this.appendChunk(audioState.sb, audioFrag);
+    };
+
+    const processAndAppendAudio = async (
+      blocks: Array<{
+        ea3Bytes: Uint8Array;
+        frameCount: number;
+        firstPts90k: number | null;
+        sampleRate: number;
+      }>,
+      isFinalEof: boolean,
+    ): Promise<void> => {
+      for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+        const blk = blocks[bIdx];
+        if (this.aborted || ms.readyState !== 'open') return;
+        if (!audioState.pipe) {
+          detectedAudioSampleRate = blk.sampleRate;
+          audioState.pipe = new PersistentAacPipeline(
+            ffmpeg,
+            blk.sampleRate,
+            options.runSerializedFfmpeg,
+          );
+          this.aacPipeline = audioState.pipe;
+        }
+        const rawPcm = await decodeEa3ToStereoPcm(
+          ffmpeg,
+          blk.ea3Bytes,
+          blk.sampleRate,
+          options.runSerializedFfmpeg,
+        );
+        if (this.aborted || ms.readyState !== 'open' || rawPcm.byteLength < 4) continue;
+
+        let alignedPcm = rawPcm;
+        if (!audioState.firstSyncDone) {
+          audioState.firstSyncDone = true;
+          const aPts = blk.firstPts90k;
+          if (aPts !== null) {
+            audioState.originPts90k = aPts;
+            // Exact presentation delta against videoOriginDts90k (minus ~1024-sample AAC priming latency)
+            const targetPresentationSec =
+              (aPts + videoPtsShift90k - videoOriginDts90k) / 90000;
+            const rawSyncSamples = Math.round(targetPresentationSec * blk.sampleRate) - 1024;
+            const clampedSyncSamples = Math.max(
+              -blk.sampleRate * 4,
+              Math.min(blk.sampleRate * 4, rawSyncSamples),
+            );
+            if (clampedSyncSamples > 0) {
+              const padBytes = clampedSyncSamples * 4;
+              const padded = new Uint8Array(padBytes + rawPcm.byteLength);
+              padded.set(rawPcm, padBytes);
+              alignedPcm = padded;
+            } else if (clampedSyncSamples < 0) {
+              audioState.remainingInitialTrimBytes = (-clampedSyncSamples) * 4;
+            }
+          }
+        }
+
+        if (audioState.remainingInitialTrimBytes > 0) {
+          const evenRaw = alignedPcm.byteLength - (alignedPcm.byteLength % 4);
+          if (evenRaw <= audioState.remainingInitialTrimBytes) {
+            audioState.remainingInitialTrimBytes -= evenRaw;
+            if (isFinalEof && bIdx === blocks.length - 1) {
+              const tailAac = await audioState.pipe.flush();
+              await appendAacSamples(tailAac, blk.sampleRate);
+            }
+            continue;
+          }
+          alignedPcm = alignedPcm.subarray(audioState.remainingInitialTrimBytes);
+          audioState.remainingInitialTrimBytes = 0;
+        } else if (
+          audioState.firstSyncDone &&
+          blk.firstPts90k !== null &&
+          audioState.originPts90k !== null
+        ) {
+          // Correct genuine MPEG-PS audio discontinuity > 80ms without creating clicks on normal jitter
+          const expectedSamplesFromPts = Math.round(
+            ((blk.firstPts90k + videoPtsShift90k - videoOriginDts90k) / 90000) * blk.sampleRate,
+          );
+          const driftSamples = expectedSamplesFromPts - audioState.sampleCursor;
+          const thresholdSamples = Math.round(blk.sampleRate * 0.08);
+          if (driftSamples > thresholdSamples && driftSamples < blk.sampleRate * 2) {
+            const padBytes = driftSamples * 4;
+            const padded = new Uint8Array(padBytes + alignedPcm.byteLength);
+            padded.set(alignedPcm, padBytes);
+            alignedPcm = padded;
+          } else if (driftSamples < -thresholdSamples) {
+            const trimBytes = Math.min(alignedPcm.byteLength - 4, -driftSamples * 4);
+            const evenTrim = trimBytes - (trimBytes % 4);
+            if (evenTrim > 0 && evenTrim < alignedPcm.byteLength) {
+              alignedPcm = alignedPcm.subarray(evenTrim);
+            }
+          }
+        }
+
+        const isLastBlock = isFinalEof && bIdx === blocks.length - 1;
+        const aacSamples = await audioState.pipe.encodePcm(alignedPcm, isLastBlock);
+        await appendAacSamples(aacSamples, blk.sampleRate);
+      }
+    };
+
+    if (pendingAudioBlocks.length > 0) {
+      await processAndAppendAudio(pendingAudioBlocks, eof);
+      if (this.aborted || ms.readyState !== 'open') return;
+    }
+
+    // Align initial currentTime cleanly to buffered intersection so video starts immediately
+    this.snapToBufferedStart(video);
+
+    const handleGapCheck = () => {
+      if (this.aborted) return;
+      if (this.bridgeBufferGap(video)) {
+        options.onBufferingChange?.(false);
+      }
+    };
+    this.boundVideo = video;
+    this.gapHandler = handleGapCheck;
+    video.addEventListener('waiting', handleGapCheck);
+    video.addEventListener('timeupdate', handleGapCheck);
+
+    options.onBufferingChange?.(false);
+    options.onFirstFrameReady?.();
+
+    // Continuous background streaming loop for remainder of the .MPS file
+    while (!this.aborted && !eof && ms.readyState === 'open') {
+      while (
+        !this.aborted &&
+        ms.readyState === 'open' &&
+        vSb.buffered.length > 0 &&
+        vSb.buffered.end(vSb.buffered.length - 1) - video.currentTime > 38
+      ) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (this.aborted || ms.readyState !== 'open') break;
+
+      const chunk = await reader.readNextChunk(3 * 1024 * 1024);
+      if (this.aborted || ms.readyState !== 'open') break;
+      eof = chunk.eof;
+
+      // Evict old history > 25s behind playhead to stay far below MSE quota on 2h20m movies
+      if (video.currentTime > 40) {
+        const removeEnd = Math.floor(video.currentTime - 25);
+        if (vSb.buffered.length > 0 && vSb.buffered.start(0) < removeEnd - 2) {
+          await this.removeRange(vSb, 0, removeEnd);
+        }
+        if (audioState.sb && audioState.sb.buffered.length > 0 && audioState.sb.buffered.start(0) < removeEnd - 2) {
+          await this.removeRange(audioState.sb, 0, removeEnd);
+        }
+        if (this.aborted || ms.readyState !== 'open') break;
+      }
+
+      if (chunk.aus.length > 0) {
+        const videoSamples = chunk.aus.map((au) => toVideoSample(au, false));
+        const vFrag = serializeMediaFragment(videoInit.iso, 1, videoSamples, true);
+        await this.appendChunk(vSb, vFrag);
+      }
+
+      if (chunk.audioEa3 && chunk.audioFrameCount > 0) {
+        await processAndAppendAudio(
+          [
+            {
+              ea3Bytes: chunk.audioEa3,
+              frameCount: chunk.audioFrameCount,
+              firstPts90k: chunk.firstAudioPts90k,
+              sampleRate: chunk.audioSampleRate,
+            },
+          ],
+          eof,
+        );
+      } else if (eof && audioState.pipe) {
+        const tailAac = await audioState.pipe.flush();
+        await appendAacSamples(tailAac, detectedAudioSampleRate);
+      }
+
+      this.bridgeBufferGap(video);
+    }
+
+    if (
+      !this.aborted &&
+      ms.readyState === 'open' &&
+      !vSb.updating &&
+      (!audioState.sb || !audioState.sb.updating)
+    ) {
+      try {
+        ms.endOfStream();
+      } catch {
+        // Ignore endOfStream race
+      }
+    }
+  }
+
+  private snapToBufferedStart(video: HTMLVideoElement): void {
+    const vStart =
+      this.videoSb && this.videoSb.buffered.length > 0 ? this.videoSb.buffered.start(0) : 0;
+    const aStart =
+      this.audioSb && this.audioSb.buffered.length > 0 ? this.audioSb.buffered.start(0) : 0;
+    const startTarget = Math.max(vStart, aStart);
+    if (startTarget > 0.005 && startTarget < 2.0 && video.currentTime < startTarget) {
+      video.currentTime = startTarget + 0.004;
+    }
+  }
+
+  private bridgeBufferGap(video: HTMLVideoElement): boolean {
+    const buffered = video.buffered;
+    if (!buffered || buffered.length === 0) return false;
+    const t = video.currentTime;
+    const firstStart = buffered.start(0);
+    if (t + 0.02 < firstStart && firstStart - t <= 2.5) {
+      video.currentTime = firstStart + 0.006;
+      if (!video.paused) void video.play().catch(() => {});
+      return true;
+    }
+    for (let i = 0; i < buffered.length - 1; i++) {
+      const endCur = buffered.end(i);
+      const startNext = buffered.start(i + 1);
+      const gap = startNext - endCur;
+      if (gap > 0 && gap <= 2.5 && t >= endCur - 0.15 && t <= startNext + 0.05) {
+        video.currentTime = startNext + 0.006;
+        if (!video.paused) void video.play().catch(() => {});
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private removeRange(sb: SourceBuffer, start: number, end: number): Promise<void> {
+    if (this.aborted || end <= start || sb.updating) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        sb.removeEventListener('updateend', done);
+        sb.removeEventListener('error', done);
+        resolve();
+      };
+      sb.addEventListener('updateend', done);
+      sb.addEventListener('error', done);
+      try {
+        sb.remove(start, end);
+      } catch {
+        done();
+      }
+    });
+  }
+
+  private appendChunk(sb: SourceBuffer, data: Uint8Array): Promise<void> {
+    if (data.byteLength === 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (this.aborted) {
+        resolve();
+        return;
+      }
+      const onUpdateEnd = () => {
+        sb.removeEventListener('updateend', onUpdateEnd);
+        sb.removeEventListener('error', onErr);
+        resolve();
+      };
+      const onErr = () => {
+        sb.removeEventListener('updateend', onUpdateEnd);
+        sb.removeEventListener('error', onErr);
+        reject(new Error('SourceBuffer append error'));
+      };
+      sb.addEventListener('updateend', onUpdateEnd);
+      sb.addEventListener('error', onErr);
+      try {
+        const buf = new ArrayBuffer(data.byteLength);
+        new Uint8Array(buf).set(data);
+        sb.appendBuffer(buf);
+      } catch (err) {
+        sb.removeEventListener('updateend', onUpdateEnd);
+        sb.removeEventListener('error', onErr);
+        reject(err);
+      }
+    });
+  }
+
+  public dispose(video?: HTMLVideoElement | null): void {
+    this.aborted = true;
+    this.aacPipeline?.dispose();
+    this.aacPipeline = null;
+
+    const targetVideo = video ?? this.boundVideo;
+    if (targetVideo && this.gapHandler) {
+      targetVideo.removeEventListener('waiting', this.gapHandler);
+      targetVideo.removeEventListener('timeupdate', this.gapHandler);
+    }
+    this.gapHandler = null;
+    this.boundVideo = null;
+
+    if (this.mediaSource && this.mediaSource.readyState === 'open') {
+      try {
+        const vIdle = !this.videoSb || !this.videoSb.updating;
+        const aIdle = !this.audioSb || !this.audioSb.updating;
+        if (vIdle && aIdle) {
+          this.mediaSource.endOfStream();
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    this.videoSb = null;
+    this.audioSb = null;
+    this.mediaSource = null;
+
+    if (video) {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    }
+
+    if (this.objectUrl) {
+      URL.revokeObjectURL(this.objectUrl);
+      this.objectUrl = null;
+    }
+  }
+}

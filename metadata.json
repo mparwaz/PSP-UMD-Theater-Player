@@ -1,0 +1,8 @@
+{
+  "name": "PSP UMD Theater",
+  "description": "Authentic Sony PSP UMD Video theater with zero-RAM ISO-9660 streaming, RCO/VSMX menu engine, and FFmpeg WebAssembly playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
