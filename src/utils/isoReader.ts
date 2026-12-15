@@ -306,6 +306,21 @@ export async function mountIsoInFFmpeg(ffmpeg: FFmpeg, file: File): Promise<stri
  * Mounts zero-RAM File slices of indexed ISO entries into FFmpeg's WORKERFS at /streams
  * so FFmpeg can read .MPS, .PMF, and .AT3 elementary streams directly from disk via File.slice().
  */
+export function buildLogicalStreamPathMap(entries: IsoFileEntry[]): Map<string, string> {
+  const pathMap = new Map<string, string>();
+  const usedNames = new Set<string>();
+  for (const entry of entries) {
+    if (entry.isDirectory || entry.size <= 0) continue;
+    let safeName = entry.path.replace(/^\/+/, '').replace(/\//g, '__');
+    if (usedNames.has(safeName)) {
+      safeName = `${entry.sector}_${safeName}`;
+    }
+    usedNames.add(safeName);
+    pathMap.set(entry.path.toUpperCase(), `/streams/${safeName}`);
+  }
+  return pathMap;
+}
+
 export async function mountIsoSlicesInFFmpeg(
   ffmpeg: FFmpeg,
   file: File,

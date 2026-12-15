@@ -19,6 +19,7 @@ import {
   inspectPsmfFile,
   type PsmfHeaderInfo,
 } from './psmfDemuxer';
+import {allocSharedBytes} from './sharedBuffer';
 import type {ClpAudioStreamInfo, ClpSubtitleStreamInfo} from './umdParser';
 
 function createBoxAvcC(
@@ -724,8 +725,20 @@ class PersistentAacPipeline {
     if (!this.ascBytes) {
       this.ascBytes = block.audioSpecificConfig;
     }
-    if (!this.isFfmpegFirstBlock && block.samples.length > 1) {
-      block.samples.shift();
+    const expectedFrames = Math.max(1, Math.round(combined.byteLength / 4096));
+    if (this.isFfmpegFirstBlock) {
+      // Keep 1 priming frame + expected data frames (trimming trailing encoder flush tail)
+      if (!flushAtEof && block.samples.length > expectedFrames + 1) {
+        block.samples.length = expectedFrames + 1;
+      }
+    } else {
+      // Discard per-call priming frame and trailing flush frame so chunk boundaries stay sample-exact
+      if (block.samples.length > 1) {
+        block.samples.shift();
+      }
+      if (!flushAtEof && block.samples.length > expectedFrames) {
+        block.samples.length = expectedFrames;
+      }
     }
     this.isFfmpegFirstBlock = false;
     return block.samples;
@@ -1006,7 +1019,8 @@ export class ContinuousFmp4Player {
 
     const toVideoSample = (au: H264AccessUnit, forceSync = false): FragmentSampleInput => {
       const dts = Math.max(0, au.dts90k - videoOriginDts90k);
-      const cts = Math.max(dts, au.pts90k + videoPtsShift90k - videoOriginDts90k);
+      // Preserve signed CTS offsets (trun.version = 1) even if deeper B-frames appear later in the film
+      const cts = Math.max(0, au.pts90k + videoPtsShift90k - videoOriginDts90k);
       return {
         data: au.avccData,
         duration: Math.max(1, au.duration90k),
@@ -1016,15 +1030,18 @@ export class ContinuousFmp4Player {
       };
     };
 
+    const AAC_PRIMING_SAMPLES = 1024;
     const audioState: {
       originPts90k: number | null;
       sampleCursor: number;
+      pcmTimelineSamplesFed: number;
       firstSyncDone: boolean;
       remainingInitialTrimBytes: number;
       pipe: PersistentAacPipeline | null;
     } = {
       originPts90k: null,
       sampleCursor: 0,
+      pcmTimelineSamplesFed: 0,
       firstSyncDone: false,
       remainingInitialTrimBytes: 0,
       pipe: null,
@@ -1062,20 +1079,21 @@ export class ContinuousFmp4Player {
 
         let alignedPcm = rawPcm;
         if (!audioState.firstSyncDone) {
-          audioState.firstSyncDone = true;
           const aPts = blk.firstPts90k;
           if (aPts !== null) {
+            audioState.firstSyncDone = true;
             audioState.originPts90k = aPts;
             const targetPresentationSec =
               (aPts + videoPtsShift90k - videoOriginDts90k) / 90000;
-            const rawSyncSamples = Math.round(targetPresentationSec * blk.sampleRate) - 1024;
+            const rawSyncSamples =
+              Math.round(targetPresentationSec * blk.sampleRate) - AAC_PRIMING_SAMPLES;
             const clampedSyncSamples = Math.max(
               -blk.sampleRate * 4,
               Math.min(blk.sampleRate * 4, rawSyncSamples),
             );
             if (clampedSyncSamples > 0) {
               const padBytes = clampedSyncSamples * 4;
-              const padded = new Uint8Array(padBytes + rawPcm.byteLength);
+              const padded = allocSharedBytes(padBytes + rawPcm.byteLength);
               padded.set(rawPcm, padBytes);
               alignedPcm = padded;
             } else if (clampedSyncSamples < 0) {
@@ -1105,14 +1123,17 @@ export class ContinuousFmp4Player {
           blk.firstPts90k !== null &&
           audioState.originPts90k !== null
         ) {
-          const expectedSamplesFromPts = Math.round(
-            ((blk.firstPts90k + videoPtsShift90k - videoOriginDts90k) / 90000) * blk.sampleRate,
-          );
-          const driftSamples = expectedSamplesFromPts - audioState.sampleCursor;
-          const thresholdSamples = Math.round(blk.sampleRate * 0.08);
+          // Track drift directly on the uncompressed PCM timeline (consistent -1024 priming offset
+          // across every block, independent of WebCodecs/FFmpeg lookahead frame buffering).
+          const expectedPcmSamples =
+            Math.round(
+              ((blk.firstPts90k + videoPtsShift90k - videoOriginDts90k) / 90000) * blk.sampleRate,
+            ) - AAC_PRIMING_SAMPLES;
+          const driftSamples = expectedPcmSamples - audioState.pcmTimelineSamplesFed;
+          const thresholdSamples = Math.round(blk.sampleRate * 0.02); // Tight 20ms lip-sync lock
           if (driftSamples > thresholdSamples && driftSamples < blk.sampleRate * 2) {
             const padBytes = driftSamples * 4;
-            const padded = new Uint8Array(padBytes + alignedPcm.byteLength);
+            const padded = allocSharedBytes(padBytes + alignedPcm.byteLength);
             padded.set(alignedPcm, padBytes);
             alignedPcm = padded;
           } else if (driftSamples < -thresholdSamples) {
@@ -1123,6 +1144,9 @@ export class ContinuousFmp4Player {
             }
           }
         }
+
+        const fedSamples = Math.floor(alignedPcm.byteLength / 4);
+        audioState.pcmTimelineSamplesFed += fedSamples;
 
         const isLastBlock = isFinalEof && bIdx === blocks.length - 1;
         const aacSamples = await audioState.pipe.encodePcm(alignedPcm, isLastBlock);

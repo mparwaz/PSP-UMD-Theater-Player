@@ -1,6 +1,6 @@
 import {FFmpeg} from '@ffmpeg/ffmpeg';
 import {ContinuousFmp4Player} from './continuousFmp4Player';
-import type {IsoFileEntry} from './isoReader';
+import {readEntryBuffer, type IsoFileEntry} from './isoReader';
 import {
   ensureH264StartsAtSps,
   extractPsmfWindow,
@@ -95,12 +95,73 @@ function runWithFFmpegLock<T>(
   });
 }
 
+async function fetchValidatedBlobUrl(
+  url: string,
+  kind: 'js' | 'wasm',
+  timeoutMs = 25000,
+): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      mode: url.startsWith('http') ? 'cors' : 'same-origin',
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url}`);
+    }
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (kind === 'wasm') {
+      if (
+        bytes.byteLength < 1024 ||
+        bytes[0] !== 0x00 ||
+        bytes[1] !== 0x61 ||
+        bytes[2] !== 0x73 ||
+        bytes[3] !== 0x6d
+      ) {
+        throw new Error(`Invalid WebAssembly binary payload from ${url}`);
+      }
+      return URL.createObjectURL(new Blob([buf], {type: 'application/wasm'}));
+    }
+    if (bytes.byteLength < 1024 || bytes[0] === 0x3c) {
+      throw new Error(`Invalid JS module payload from ${url}`);
+    }
+    return URL.createObjectURL(new Blob([buf], {type: 'text/javascript'}));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function loadFfmpegWithTimeout(
+  ffmpeg: FFmpeg,
+  config: {coreURL: string; wasmURL: string},
+  timeoutMs = 25000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      ffmpeg.load(config),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`FFmpeg WebAssembly worker timed out after ${timeoutMs / 1000}s`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
- * Loads the FFmpeg WebAssembly engine using local same-origin core assets served by Vite
- * (compatible with COOP/COEP cross-origin isolation).
+ * Loads the FFmpeg WebAssembly engine using validated Blob URLs derived from local
+ * same-origin core assets first, with automatic CDN fallbacks and timeout guards so
+ * deployments under COOP/COEP (such as Vercel) never hang silently during initialization.
  */
 export async function getFFmpegInstance(
   onLog?: (message: string) => void,
+  onStatus?: (detail: string) => void,
 ): Promise<FFmpeg> {
   if (sharedFFmpeg && sharedFFmpeg.loaded) {
     return sharedFFmpeg;
@@ -109,17 +170,74 @@ export async function getFFmpegInstance(
     return loadPromise;
   }
 
+  const candidateBases = [
+    {label: 'same-origin WASM core', base: '/ffmpeg-core'},
+    {label: 'jsDelivr WASM mirror', base: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'},
+    {label: 'unpkg WASM mirror', base: 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm'},
+  ];
+
   loadPromise = (async () => {
-    const ffmpeg = new FFmpeg();
-    if (onLog) {
-      ffmpeg.on('log', ({message}) => onLog(message));
+    let lastError: unknown = null;
+
+    for (const candidate of candidateBases) {
+      const ffmpeg = new FFmpeg();
+      if (onLog) {
+        ffmpeg.on('log', ({message}) => onLog(message));
+      }
+      let coreBlobUrl: string | null = null;
+      let wasmBlobUrl: string | null = null;
+      try {
+        onStatus?.(`Fetching FFmpeg WASM (${candidate.label})...`);
+        [coreBlobUrl, wasmBlobUrl] = await Promise.all([
+          fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.js`, 'js', 25000),
+          fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.wasm`, 'wasm', 35000),
+        ]);
+        onStatus?.('Initializing WebAssembly worker...');
+        await loadFfmpegWithTimeout(ffmpeg, {coreURL: coreBlobUrl, wasmURL: wasmBlobUrl}, 25000);
+        sharedFFmpeg = ffmpeg;
+        return ffmpeg;
+      } catch (err) {
+        lastError = err;
+        console.warn(`[UMD] FFmpeg load attempt failed (${candidate.label}):`, err);
+        try {
+          ffmpeg.terminate();
+        } catch {
+          // Ignore terminate error
+        }
+      } finally {
+        if (coreBlobUrl) URL.revokeObjectURL(coreBlobUrl);
+        if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
+      }
     }
-    await ffmpeg.load({
-      coreURL: '/ffmpeg-core/ffmpeg-core.js',
-      wasmURL: '/ffmpeg-core/ffmpeg-core.wasm',
-    });
-    sharedFFmpeg = ffmpeg;
-    return ffmpeg;
+
+    // Final direct attempt using bare relative URLs in case Blob Worker import is restricted
+    const directFfmpeg = new FFmpeg();
+    if (onLog) {
+      directFfmpeg.on('log', ({message}) => onLog(message));
+    }
+    try {
+      await loadFfmpegWithTimeout(
+        directFfmpeg,
+        {
+          coreURL: '/ffmpeg-core/ffmpeg-core.js',
+          wasmURL: '/ffmpeg-core/ffmpeg-core.wasm',
+        },
+        20000,
+      );
+      sharedFFmpeg = directFfmpeg;
+      return directFfmpeg;
+    } catch (directErr) {
+      try {
+        directFfmpeg.terminate();
+      } catch {
+        // Ignore terminate error
+      }
+      throw lastError instanceof Error
+        ? lastError
+        : directErr instanceof Error
+          ? directErr
+          : new Error('Unable to initialize FFmpeg WebAssembly worker.');
+    }
   })();
 
   try {
@@ -304,34 +422,67 @@ export async function transcodeIcon1Pmf(
 
 /**
  * Converts SND0.AT3 (ATRAC3+ XMB preview music) into an AAC/M4A Blob URL.
+ * Reads from mounted WORKERFS at3Path when available, or falls back to direct File.slice()
+ * read into MEMFS so audio previews work even if WORKERFS is unavailable.
  */
 export async function transcodeSnd0At3(
   ffmpeg: FFmpeg,
   at3Path: string,
+  file?: File,
+  entry?: IsoFileEntry,
 ): Promise<string | null> {
   return runWithFFmpegLock(async () => {
-    const outName = `snd0_${Date.now()}.m4a`;
+    const tag = Date.now();
+    const outName = `snd0_${tag}.m4a`;
+    const memName = `snd0_in_${tag}.at3`;
+    let usedMemInput = false;
     try {
-      const code = await ffmpeg.exec([
-        '-i',
-        at3Path,
-        '-c:a',
-        'aac',
-        '-b:a',
-        '160k',
-        '-f',
-        'ipod',
-        outName,
-      ]);
+      let code = -1;
+      if (at3Path) {
+        try {
+          code = await ffmpeg.exec([
+            '-i',
+            at3Path,
+            '-c:a',
+            'aac',
+            '-b:a',
+            '160k',
+            '-f',
+            'ipod',
+            outName,
+          ]);
+        } catch {
+          code = -1;
+        }
+      }
+      if (code !== 0 && file && entry && entry.size > 0 && entry.size <= 16 * 1024 * 1024) {
+        const at3Buf = await readEntryBuffer(file, entry);
+        await ffmpeg.writeFile(memName, new Uint8Array(at3Buf));
+        usedMemInput = true;
+        code = await ffmpeg.exec([
+          '-i',
+          memName,
+          '-c:a',
+          'aac',
+          '-b:a',
+          '160k',
+          '-f',
+          'ipod',
+          outName,
+        ]);
+      }
       if (code !== 0) return null;
       const data = await ffmpeg.readFile(outName);
-      await ffmpeg.deleteFile(outName).catch(() => {});
       const bytes = data instanceof Uint8Array ? new Uint8Array(data) : new Uint8Array();
       if (bytes.byteLength < 128) return null;
       return URL.createObjectURL(new Blob([bytes.slice().buffer], {type: 'audio/mp4'}));
     } catch {
-      await ffmpeg.deleteFile(outName).catch(() => {});
       return null;
+    } finally {
+      await ffmpeg.deleteFile(outName).catch(() => {});
+      if (usedMemInput) {
+        await ffmpeg.deleteFile(memName).catch(() => {});
+      }
     }
   });
 }

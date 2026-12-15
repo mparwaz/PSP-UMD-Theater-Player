@@ -15,6 +15,7 @@ import {
   transcodeSnd0At3,
 } from './utils/ffmpegPipeline';
 import {
+  buildLogicalStreamPathMap,
   findIsoEntry,
   listIsoDirectory,
   mountIsoInFFmpeg,
@@ -145,12 +146,23 @@ export default function App() {
 
         // Initialize FFmpeg WASM & mount WORKERFS zero-RAM slices
         setLoading({
-          step: 'Mounting Zero-RAM WORKERFS',
-          detail: 'Loading FFmpeg WebAssembly and mounting ISO disk slices',
+          step: 'Loading FFmpeg WebAssembly',
+          detail: 'Initializing local WebAssembly engine (SharedArrayBuffer / Blob WASM)',
           percent: 65,
         });
-        const ffmpeg = await getFFmpegInstance();
-        await mountIsoInFFmpeg(ffmpeg, file);
+        const ffmpeg = await getFFmpegInstance(undefined, (detail) => {
+          setLoading({
+            step: 'Loading FFmpeg WebAssembly',
+            detail,
+            percent: 68,
+          });
+        });
+
+        setLoading({
+          step: 'Mounting Zero-RAM WORKERFS',
+          detail: 'Binding ISO-9660 File.slice() stream descriptors without RAM copy',
+          percent: 74,
+        });
 
         const icon1Entry = findIsoEntry(isoIndex, '/UMD_VIDEO/ICON1.PMF');
         const snd0Entry = findIsoEntry(isoIndex, '/UMD_VIDEO/SND0.AT3');
@@ -159,7 +171,35 @@ export default function App() {
           ...(icon1Entry ? [icon1Entry] : []),
           ...(snd0Entry ? [snd0Entry] : []),
         ];
-        const streamPathMap = await mountIsoSlicesInFFmpeg(ffmpeg, file, sliceTargets);
+
+        const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+          Promise.race([
+            promise,
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms),
+            ),
+          ]);
+
+        try {
+          await withTimeout(mountIsoInFFmpeg(ffmpeg, file), 8000, 'WORKERFS /iso mount');
+        } catch (mountErr) {
+          console.warn('[UMD] Optional /iso WORKERFS mount skipped (using File.slice() directly):', mountErr);
+        }
+
+        let streamPathMap: Map<string, string>;
+        try {
+          streamPathMap = await withTimeout(
+            mountIsoSlicesInFFmpeg(ffmpeg, file, sliceTargets),
+            8000,
+            'WORKERFS /streams mount',
+          );
+        } catch (sliceMountErr) {
+          console.warn(
+            '[UMD] /streams WORKERFS slice mount skipped (using direct File.slice() demuxing):',
+            sliceMountErr,
+          );
+          streamPathMap = buildLogicalStreamPathMap(sliceTargets);
+        }
 
         // Convert ICON1.PMF and SND0.AT3 if present
         setLoading({
@@ -178,10 +218,8 @@ export default function App() {
 
         let snd0AudioUrl: string | null = null;
         if (snd0Entry) {
-          const at3Path = streamPathMap.get(snd0Entry.path.toUpperCase());
-          if (at3Path) {
-            snd0AudioUrl = await transcodeSnd0At3(ffmpeg, at3Path);
-          }
+          const at3Path = streamPathMap.get(snd0Entry.path.toUpperCase()) ?? '';
+          snd0AudioUrl = await transcodeSnd0At3(ffmpeg, at3Path, file, snd0Entry);
         }
 
         const featureClip =

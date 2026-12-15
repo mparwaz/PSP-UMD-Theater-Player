@@ -84,10 +84,10 @@ All processing runs 100% locally in the browser—your `.iso` file never leaves 
 | 3a. H.264 AU Engine (h264AuParser.ts) |   | 3b. Continuous Audio Pipeline   |
 | - EBSP -> RBSP SPS/VUI/Slice parser   |   | (continuousFmp4Player.ts)       |
 | - Cross-chunk multi-slice AU builder  |   | - FFmpeg OMA -> s16le PCM       |
-| - DTS lookahead & PTS normalization   |   | - PTS-locked initial trim/pad   |
-| - Length-prefixed AVCC sample output  |   | - Drift correction (+/-80ms)    |
-+---------------------+-----------------+   | - WebCodecs AudioEncoder (ADTS  |
-                      |                     |   stripped) / FFmpeg+MP4Box     |
+| - Ascending-PTS lookahead DTS solver  |   | - PTS-locked initial trim/pad   |
+| - Length-prefixed AVCC sample output  |   | - PCM drift lock (+/-20ms)      |
++---------------------+-----------------+   | - SharedArrayBuffer staging     |
+                      |                     | - WebCodecs / FFmpeg+MP4Box     |
                       |                     +-----------------+---------------+
                       +-------------------+-------------------+
                                           |
@@ -190,8 +190,8 @@ Instead of chopping H.264 streams blindly between chunks (which breaks Open-GOP 
   - Pre-decodes opening audio blocks before adding the `SourceBuffer`, anchors startup on the first IDR (or Open-GOP I-frame with leading RASL B-frame pruning), and bridges micro-gaps across buffer seams (`bridgeBufferGap`).
 - **Audio Decode, Sync & Hybrid AAC Encode (`PersistentAacPipeline`)**:
   - Audio-only FFmpeg WASM decodes each chunk's `.ea3` payload to stereo `s16le` PCM (`~25ms` per chunk) under a priority-aware WASM lock (`playback` tasks always preempt `background` thumbnail tasks).
-  - First-block PTS alignment calculates `targetPresentationSec = (aPts + videoPtsShift90k - videoOriginDts90k) / 90000` minus the 1024-sample AAC priming delay, padding silence or trimming samples accurately—plus dynamic `±80ms` drift monitoring across chunks to keep dialogue lip-synced across 2+ hour films.
-  - Encodes PCM via browser **WebCodecs `AudioEncoder`** (`mp4a.40.2`, 192 kbps) with automatic **7/9-byte ADTS header stripping** (for Android MediaCodec backends that emit ADTS-wrapped frames), and automatically falls back to FFmpeg WASM + `MP4Box` sample extraction (`encodePcmViaFfmpegMp4Box`, discarding per-call encoder priming frames after block 0) if WebCodecs is unavailable or emits no frames.
+  - `ContinuousPsmfReader` anchors `firstAudioPts90k` from untouched PES packet boundaries (`isFreshStart`) so multi-chunk `carryAudioRaw` leftovers never shift audio PTS earlier, and `ContinuousFmp4Player` tracks drift directly on the uncompressed PCM timeline (`-1024`-sample AAC priming compensated consistently across every block) with a tight **±20ms** lip-sync lock and `SharedArrayBuffer` chunk staging (`src/utils/sharedBuffer.ts`).
+  - Encodes PCM via browser **WebCodecs `AudioEncoder`** (`mp4a.40.2`, 192 kbps) with automatic **7/9-byte ADTS header stripping** (for Android MediaCodec backends that emit ADTS-wrapped frames), and automatically falls back to FFmpeg WASM + `MP4Box` sample extraction (`encodePcmViaFfmpegMp4Box`, trimming per-call priming and flush tail frames) if WebCodecs is unavailable or emits no frames.
 - **Fallback Chunked MSE & Single-Blob Paths (`MseStreamController`)**:
   - Short clips (`<= 50 MB` and `<= 120s`) transmux directly to a single MP4 Blob (`icon1.pmf` and small extras).
   - If `ContinuousFmp4Player` cannot start, `MseStreamController` falls back to GOP-chained `transmuxMpsSegmentWithMeta` (synthesizing a clean `0xBA` + `0xBC` + `0xE0` MPEG-PS stream preserving 90 kHz PTS/DTS alongside `atrim`/`adelay`-aligned `audio.ea3`), complete with `QuotaExceededError` eviction recovery.
@@ -247,21 +247,18 @@ The application (`src/App.tsx`) progresses through six hardware-inspired stages 
 
 ---
 
-## Cross-Origin Isolation (COOP/COEP) & FFmpeg WASM Assets
+## Cross-Origin Isolation (COOP/COEP/CORP), `SharedArrayBuffer` & Vercel Deployment
 
-`@ffmpeg/ffmpeg` (`0.12.15`) + `@ffmpeg/core` (`0.12.10`) run inside a Web Worker and require same-origin core assets and proper cross-origin headers when `SharedArrayBuffer` is enabled.
+`@ffmpeg/ffmpeg` (`0.12.15`) + `@ffmpeg/core` (`0.12.10`) run inside an ES Module Web Worker and use `SharedArrayBuffer` staging (`src/utils/sharedBuffer.ts`) when cross-origin isolation is active.
 
-`vite.config.ts` handles both dev and production builds automatically:
-- **COOP / COEP Headers**: Sets `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on dev and preview responses (`optimizeDeps.exclude` skips pre-bundling `@ffmpeg/ffmpeg` and `@ffmpeg/util`).
-- **FFmpeg Core Asset Serving (`ffmpegCoreAssetsPlugin`)**:
-  - In dev: Intercepts `/ffmpeg-core/ffmpeg-core.js` and `/ffmpeg-core/ffmpeg-core.wasm` directly from `node_modules/@ffmpeg/core/dist/esm` with `Cross-Origin-Resource-Policy: same-origin`.
-  - On `vite build`: Copies `ffmpeg-core.js` and `ffmpeg-core.wasm` into `dist/ffmpeg-core/`.
-
-If deploying the static `dist/` output to a hosting provider (e.g., Nginx, Cloudflare Pages, Vercel, Netlify), configure these HTTP response headers on your server so `SharedArrayBuffer` and WASM loading stay active:
+- **Vite (`vite.config.ts`)**: Sets `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`, `worker: { format: 'es' }`, excludes `@ffmpeg/ffmpeg`/`@ffmpeg/util` from pre-bundling, and serves/copies `/ffmpeg-core/ffmpeg-core.js` + `ffmpeg-core.wasm` into `dist/ffmpeg-core/`.
+- **Vercel (`vercel.json`) & `index.html`**: Enforces `COOP`, `COEP`, and `Cross-Origin-Resource-Policy: same-origin` on `/(.*)`, `/assets/(.*)`, `/ffmpeg-core/(.*)`, and `*.wasm` (with `Content-Type: application/wasm`), and adds `crossorigin="anonymous"` to Google Fonts in `index.html`.
+- **Blob WASM Loader & WORKERFS Timeout Guards (`src/utils/ffmpegPipeline.ts` & `src/App.tsx`)**: Pre-fetches and validates JS & WASM (`\0asm` header check) into same-origin `blob:` URLs with `25s` timeout guards and jsDelivr/unpkg CDN fallback, plus `8s` non-blocking WORKERFS mount timeouts (since streaming demuxers read `.MPS` directly via zero-RAM `File.slice()`).
 
 ```http
 Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
+Cross-Origin-Resource-Policy: same-origin
 ```
 
 ---
@@ -296,7 +293,8 @@ Cross-Origin-Embedder-Policy: require-corp
         ├── psmfDemuxer.ts          # Stateful MPEG-PS/PSMF demuxer, PTS binary seek, ATRAC3+ -> .EA3
         ├── h264AuParser.ts         # EBSP->RBSP SPS/VUI/Slice parser, cross-chunk AU builder, AVCC packer
         ├── continuousFmp4Player.ts # Single-SourceBuffer MP4Box muxer & WebCodecs/FFmpeg AAC sync engine
-        ├── ffmpegPipeline.ts       # FFmpeg priority queue, MseStreamController, probing, ICON1/SND0/thumbs
+        ├── ffmpegPipeline.ts       # FFmpeg priority queue, Blob WASM/CDN loader, MseStreamController
+        ├── sharedBuffer.ts         # SharedArrayBuffer & Atomics ring buffer staging helpers
         └── pspAudio.ts             # Synthesized Web Audio API PSP XMB sound effects
 ```
 

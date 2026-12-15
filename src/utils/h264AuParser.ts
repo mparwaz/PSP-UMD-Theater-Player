@@ -375,6 +375,7 @@ interface PesTimestampSpan {
   end: number;
   pts90k: number | null;
   dts90k: number | null;
+  consumed?: boolean;
 }
 
 /**
@@ -405,6 +406,8 @@ export class AnnexBToAccessUnitStream {
   private lastAssignedDts90k = -1;
   private lastAnchorDts90k = -1;
   private framesSinceAnchor = 0;
+  private hasSeenPesDts = false;
+  private readonly pendingDecodePtsPool: number[] = [];
   private estimatedStep90k = 3003; // Default 29.97fps, refined automatically from SPS VUI & PES PTS
 
   private pendingTimestampAus: H264AccessUnit[] = [];
@@ -429,7 +432,7 @@ export class AnnexBToAccessUnitStream {
     }
     this.pruneConsumedSpans();
 
-    const readyCount = Math.max(0, this.pendingTimestampAus.length - 4);
+    const readyCount = Math.max(0, this.pendingTimestampAus.length - 6);
     if (readyCount === 0) return [];
     this.assignTimestamps(this.pendingTimestampAus, readyCount);
     return this.pendingTimestampAus.splice(0, readyCount);
@@ -458,18 +461,39 @@ export class AnnexBToAccessUnitStream {
     }
   }
 
+  private insertDecodePoolPts(pts90k: number): void {
+    // Sorted insertion into small lookahead pool
+    let idx = this.pendingDecodePtsPool.length;
+    while (idx > 0 && this.pendingDecodePtsPool[idx - 1] > pts90k) {
+      idx--;
+    }
+    this.pendingDecodePtsPool.splice(idx, 0, pts90k);
+  }
+
   private findTimestampsForAu(startOff: number, vclOff: number): {
     pts90k: number | null;
     dts90k: number | null;
   } {
     for (const span of this.pesSpans) {
-      if (startOff >= span.start && startOff < span.end && (span.pts90k !== null || span.dts90k !== null)) {
+      if (
+        !span.consumed &&
+        startOff >= span.start &&
+        startOff < span.end &&
+        (span.pts90k !== null || span.dts90k !== null)
+      ) {
+        span.consumed = true;
         return {pts90k: span.pts90k, dts90k: span.dts90k};
       }
     }
     if (vclOff >= 0 && vclOff !== startOff) {
       for (const span of this.pesSpans) {
-        if (vclOff >= span.start && vclOff < span.end && (span.pts90k !== null || span.dts90k !== null)) {
+        if (
+          !span.consumed &&
+          vclOff >= span.start &&
+          vclOff < span.end &&
+          (span.pts90k !== null || span.dts90k !== null)
+        ) {
+          span.consumed = true;
           return {pts90k: span.pts90k, dts90k: span.dts90k};
         }
       }
@@ -693,6 +717,12 @@ export class AnnexBToAccessUnitStream {
     }
 
     const {pts90k, dts90k} = this.findTimestampsForAu(startOff, vclOff);
+    if (dts90k !== null) {
+      this.hasSeenPesDts = true;
+    }
+    if (pts90k !== null) {
+      this.insertDecodePoolPts(pts90k);
+    }
 
     return {
       avccData: avcc,
@@ -712,7 +742,7 @@ export class AnnexBToAccessUnitStream {
   private assignTimestamps(aus: H264AccessUnit[], count: number): void {
     if (count === 0) return;
 
-    // Refine frame step from explicit DTS anchors or sorted distinct PTS when VUI was absent
+    // Refine frame step from explicit DTS anchors or adjacent sorted PTS deltas when VUI was absent
     if (!this.spsInfo?.fps) {
       const dtsAnchors: Array<{idx: number; dts: number}> = [];
       const sortedPts: number[] = [];
@@ -734,9 +764,26 @@ export class AnnexBToAccessUnitStream {
         }
       } else if (sortedPts.length >= 6) {
         sortedPts.sort((a, b) => a - b);
-        const span = sortedPts[sortedPts.length - 1] - sortedPts[0];
-        const cand = span / (sortedPts.length - 1);
-        if (cand >= 1400 && cand <= 6000) this.estimatedStep90k = cand;
+        const deltas: number[] = [];
+        for (let i = 1; i < sortedPts.length; i++) {
+          const d = sortedPts[i] - sortedPts[i - 1];
+          if (d >= 1400 && d <= 4600) {
+            deltas.push(d);
+          }
+        }
+        if (deltas.length >= 3) {
+          deltas.sort((a, b) => a - b);
+          const median = deltas[Math.floor(deltas.length / 2)];
+          const stdSteps = [3753.75, 3750, 3600, 3003, 3000, 1800, 1501.5, 1500];
+          let snapped = median;
+          for (const s of stdSteps) {
+            if (Math.abs(median - s) / s <= 0.008) {
+              snapped = s;
+              break;
+            }
+          }
+          this.estimatedStep90k = snapped;
+        }
       }
     }
 
@@ -750,10 +797,40 @@ export class AnnexBToAccessUnitStream {
         dts = au.pesDts90k;
         this.lastAnchorDts90k = dts;
         this.framesSinceAnchor = 0;
+        while (
+          this.pendingDecodePtsPool.length > 0 &&
+          this.pendingDecodePtsPool[0] <= dts - step * 4
+        ) {
+          this.pendingDecodePtsPool.shift();
+        }
+      } else if (!this.hasSeenPesDts && au.pesPts90k !== null && this.pendingDecodePtsPool.length > 0) {
+        // When PES packets carry PTS without DTS, decode timestamps follow ascending PTS lookahead
+        // cleanly without cumulative step drift across B-frame pyramids.
+        while (
+          this.pendingDecodePtsPool.length > 0 &&
+          this.lastAssignedDts90k >= 0 &&
+          this.pendingDecodePtsPool[0] <= this.lastAssignedDts90k
+        ) {
+          this.pendingDecodePtsPool.shift();
+        }
+        if (
+          this.pendingDecodePtsPool.length > 0 &&
+          (this.lastAssignedDts90k < 0 ||
+            this.pendingDecodePtsPool[0] - this.lastAssignedDts90k <= step * 1.45)
+        ) {
+          dts = this.pendingDecodePtsPool.shift()!;
+          this.lastAnchorDts90k = dts;
+          this.framesSinceAnchor = 0;
+        } else {
+          this.framesSinceAnchor++;
+          dts =
+            this.lastAnchorDts90k >= 0
+              ? Math.round(this.lastAnchorDts90k + this.framesSinceAnchor * step)
+              : au.pesPts90k;
+        }
       } else if (au.pesPts90k !== null) {
-        // Look ahead across queued AUs (including lookahead tail) to catch reordered B-frames
         let futureSmallerPts = false;
-        for (let k = i + 1; k < Math.min(aus.length, i + 5); k++) {
+        for (let k = i + 1; k < Math.min(aus.length, i + 6); k++) {
           const fPts = aus[k].pesPts90k;
           if (fPts !== null && fPts < au.pesPts90k) {
             futureSmallerPts = true;

@@ -1793,7 +1793,13 @@ export class ContinuousPsmfReader {
 
   // Continuous ATRAC3+ audio extraction state across reads
   private carryAudioRaw = new Uint8Array(0);
-  private carryAudioSpans: Array<{start: number; end: number; pts90k: number | null}> = [];
+  private carryAudioSpans: Array<{
+    start: number;
+    end: number;
+    pts90k: number | null;
+    isFreshStart: boolean;
+    consumedFromOrigin: number;
+  }> = [];
   private lockedAudioCfg: {
     cfgHi: number;
     cfgLo: number;
@@ -2083,7 +2089,13 @@ export class ContinuousPsmfReader {
         merged.set(this.carryAudioRaw, 0);
         let w = this.carryAudioRaw.byteLength;
         for (const p of newPieces) {
-          this.carryAudioSpans.push({start: w, end: w + p.data.byteLength, pts90k: p.pts90k});
+          this.carryAudioSpans.push({
+            start: w,
+            end: w + p.data.byteLength,
+            pts90k: p.pts90k,
+            isFreshStart: true,
+            consumedFromOrigin: 0,
+          });
           merged.set(p.data, w);
           w += p.data.byteLength;
         }
@@ -2103,12 +2115,22 @@ export class ContinuousPsmfReader {
 
     const combined = new Uint8Array(totalLen);
     combined.set(this.carryAudioRaw, 0);
-    const spans: Array<{start: number; end: number; pts90k: number | null}> = [
-      ...this.carryAudioSpans,
-    ];
+    const spans: Array<{
+      start: number;
+      end: number;
+      pts90k: number | null;
+      isFreshStart: boolean;
+      consumedFromOrigin: number;
+    }> = [...this.carryAudioSpans];
     let w = this.carryAudioRaw.byteLength;
     for (const p of newPieces) {
-      spans.push({start: w, end: w + p.data.byteLength, pts90k: p.pts90k});
+      spans.push({
+        start: w,
+        end: w + p.data.byteLength,
+        pts90k: p.pts90k,
+        isFreshStart: true,
+        consumedFromOrigin: 0,
+      });
       combined.set(p.data, w);
       w += p.data.byteLength;
     }
@@ -2183,11 +2205,16 @@ export class ContinuousPsmfReader {
       // Advance cursor directly to bestSyncPos on the very first detection
       const trimmedSpans = spans
         .filter((s) => s.end > bestSyncPos)
-        .map((s) => ({
-          start: Math.max(0, s.start - bestSyncPos),
-          end: s.end - bestSyncPos,
-          pts90k: s.pts90k,
-        }));
+        .map((s) => {
+          const skipped = Math.max(0, bestSyncPos - s.start);
+          return {
+            start: Math.max(0, s.start - bestSyncPos),
+            end: s.end - bestSyncPos,
+            pts90k: s.pts90k,
+            isFreshStart: s.isFreshStart && skipped === 0,
+            consumedFromOrigin: s.consumedFromOrigin + skipped,
+          };
+        });
       return this.extractLockedFrames(combined.subarray(bestSyncPos), trimmedSpans, isEof);
     }
 
@@ -2196,7 +2223,13 @@ export class ContinuousPsmfReader {
 
   private extractLockedFrames(
     combined: Uint8Array,
-    spans: Array<{start: number; end: number; pts90k: number | null}>,
+    spans: Array<{
+      start: number;
+      end: number;
+      pts90k: number | null;
+      isFreshStart: boolean;
+      consumedFromOrigin: number;
+    }>,
     isEof: boolean,
   ): {
     ea3Bytes: Uint8Array | null;
@@ -2207,6 +2240,7 @@ export class ContinuousPsmfReader {
     const cfg = this.lockedAudioCfg!;
     const stride = cfg.hdrBytes + cfg.frameSize;
     const frames: Uint8Array[] = [];
+    const frameOffsets: number[] = [];
     let firstFramePos = -1;
     let cursor = 0;
 
@@ -2245,6 +2279,7 @@ export class ContinuousPsmfReader {
       }
 
       if (firstFramePos < 0) firstFramePos = cursor;
+      frameOffsets.push(cursor);
       const payloadStart = cursor + cfg.hdrBytes;
       frames.push(combined.subarray(payloadStart, payloadStart + cfg.frameSize));
       cursor += stride;
@@ -2255,11 +2290,16 @@ export class ContinuousPsmfReader {
       this.carryAudioRaw = combined.slice(cursor);
       this.carryAudioSpans = spans
         .filter((s) => s.end > cursor)
-        .map((s) => ({
-          start: Math.max(0, s.start - cursor),
-          end: s.end - cursor,
-          pts90k: s.pts90k,
-        }));
+        .map((s) => {
+          const skipped = Math.max(0, cursor - s.start);
+          return {
+            start: Math.max(0, s.start - cursor),
+            end: s.end - cursor,
+            pts90k: s.pts90k,
+            isFreshStart: s.isFreshStart && skipped === 0,
+            consumedFromOrigin: s.consumedFromOrigin + skipped,
+          };
+        });
     } else {
       this.carryAudioRaw = new Uint8Array(0);
       this.carryAudioSpans = [];
@@ -2276,30 +2316,28 @@ export class ContinuousPsmfReader {
 
     let firstAudioPts90k: number | null = null;
     if (firstFramePos >= 0 && spans.length > 0) {
+      const estFrameTicks = (2048 * 90000) / cfg.sampleRate;
+
+      // Prefer an untouched PES span whose start aligns cleanly with a PES packet header (zero carry bias)
       for (let k = 0; k < spans.length; k++) {
-        if (firstFramePos >= spans[k].start && firstFramePos < spans[k].end) {
-          if (spans[k].pts90k !== null) {
-            firstAudioPts90k = spans[k].pts90k;
-          } else {
-            for (let j = k + 1; j < spans.length; j++) {
-              const jPts = spans[j].pts90k;
-              if (jPts !== null) {
-                let jSync = spans[j].start;
-                for (let p = spans[j].start; p < Math.min(combined.byteLength - 4, spans[j].end); p++) {
-                  const cand = isValidAtrac3pHeaderAt(combined, p);
-                  if (cand && cand.frameSize === cfg.frameSize) {
-                    jSync = p;
-                    break;
-                  }
-                }
-                const estFrameTicks = (2048 * 90000) / cfg.sampleRate;
-                const framesBetween = Math.max(0, Math.round((jSync - firstFramePos) / stride));
-                firstAudioPts90k = Math.max(0, jPts - framesBetween * estFrameTicks);
-                break;
-              }
-            }
-          }
+        const sp = spans[k];
+        if (!sp.isFreshStart || sp.pts90k === null) continue;
+        const firstIdxInSpan = frameOffsets.findIndex((off) => off >= sp.start && off < sp.end);
+        if (firstIdxInSpan >= 0) {
+          firstAudioPts90k = Math.max(0, sp.pts90k - firstIdxInSpan * estFrameTicks);
           break;
+        }
+      }
+
+      // Fallback if this tiny read fell entirely inside carried bytes
+      if (firstAudioPts90k === null) {
+        for (let k = 0; k < spans.length; k++) {
+          const sp = spans[k];
+          if (firstFramePos >= sp.start && firstFramePos < sp.end && sp.pts90k !== null) {
+            const consumedFrames = Math.round(sp.consumedFromOrigin / stride);
+            firstAudioPts90k = sp.pts90k + consumedFrames * estFrameTicks;
+            break;
+          }
         }
       }
     }

@@ -1,5 +1,6 @@
 import {Disc, FolderOpen, HardDrive, Loader2} from 'lucide-react';
 import {useRef, useState, type DragEvent} from 'react';
+import {getSharedMemoryDiagnostics} from '../utils/sharedBuffer';
 import {PspCircleGlyph, PspCrossGlyph, PspSquareGlyph, PspTriangleGlyph} from './PspGlyphs';
 
 export interface LoadingProgress {
@@ -36,7 +37,8 @@ export function DiscDropZone({
     handleFiles(e.dataTransfer.files);
   };
 
-  const sharedArrayBufferOk = typeof SharedArrayBuffer !== 'undefined';
+  const sharedDiagnostics = getSharedMemoryDiagnostics();
+  const sharedArrayBufferOk = sharedDiagnostics.sharedArrayBufferAvailable;
 
   return (
     <div className="relative z-10 min-h-screen flex flex-col justify-between px-6 py-8 md:px-12 lg:px-16 max-w-6xl mx-auto">
@@ -80,7 +82,7 @@ export function DiscDropZone({
             <div className="flex items-center justify-between gap-4">
               <span>Cross-Origin Isolation</span>
               <span className="font-mono text-zinc-200 tabular-nums">
-                {sharedArrayBufferOk ? 'SharedArrayBuffer Ready' : 'Standard Memory Mode'}
+                {sharedArrayBufferOk ? sharedDiagnostics.modeLabel : 'Standard Memory Mode'}
               </span>
             </div>
             <div className="flex items-center justify-between gap-4">

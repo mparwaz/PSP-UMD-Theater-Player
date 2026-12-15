@@ -7,6 +7,7 @@ import {defineConfig, type Plugin} from 'vite';
 const COOP_COEP_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
+  'Cross-Origin-Resource-Policy': 'same-origin',
 };
 
 function ffmpegCoreAssetsPlugin(): Plugin {
@@ -18,6 +19,7 @@ function ffmpegCoreAssetsPlugin(): Plugin {
       server.middlewares.use((req, res, next) => {
         res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
         res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 
         const urlPath = (req.url || '').split('?')[0];
         if (urlPath === '/ffmpeg-core/ffmpeg-core.js' || urlPath === '/ffmpeg-core/ffmpeg-core.wasm') {
@@ -78,6 +80,9 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+    },
+    worker: {
+      format: 'es' as const,
     },
     optimizeDeps: {
       exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
