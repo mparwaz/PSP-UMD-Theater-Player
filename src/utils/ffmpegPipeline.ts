@@ -125,7 +125,7 @@ async function fetchValidatedBlobUrl(
       }
       return URL.createObjectURL(new Blob([buf], {type: 'application/wasm'}));
     }
-    if (bytes.byteLength < 1024 || bytes[0] === 0x3c) {
+    if (bytes.byteLength < 64 || bytes[0] === 0x3c) {
       throw new Error(`Invalid JS module payload from ${url}`);
     }
     return URL.createObjectURL(new Blob([buf], {type: 'text/javascript'}));
@@ -136,7 +136,7 @@ async function fetchValidatedBlobUrl(
 
 async function loadFfmpegWithTimeout(
   ffmpeg: FFmpeg,
-  config: {coreURL: string; wasmURL: string},
+  config: {coreURL: string; wasmURL: string; workerURL?: string},
   timeoutMs = 25000,
 ): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -155,9 +155,10 @@ async function loadFfmpegWithTimeout(
 }
 
 /**
- * Loads the FFmpeg WebAssembly engine using validated Blob URLs derived from local
- * same-origin core assets first, with automatic CDN fallbacks and timeout guards so
- * deployments under COOP/COEP (such as Vercel) never hang silently during initialization.
+ * Loads the FFmpeg WebAssembly engine using validated Blob URLs derived from multi-threaded
+ * @ffmpeg/core-mt when `self.crossOriginIsolated === true`, falling back to local same-origin
+ * single-threaded core assets and CDN mirrors with timeout guards so deployments under
+ * COOP/COEP (such as Vercel) never hang silently during initialization.
  */
 export async function getFFmpegInstance(
   onLog?: (message: string) => void,
@@ -170,10 +171,33 @@ export async function getFFmpegInstance(
     return loadPromise;
   }
 
-  const candidateBases = [
-    {label: 'same-origin WASM core', base: '/ffmpeg-core'},
-    {label: 'jsDelivr WASM mirror', base: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'},
-    {label: 'unpkg WASM mirror', base: 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm'},
+  const canUseMt = typeof self !== 'undefined' && self.crossOriginIsolated === true;
+  const candidateBases: Array<{label: string; base: string; multiThread: boolean}> = [
+    ...(canUseMt
+      ? [
+          {
+            label: 'jsDelivr WASM core-mt',
+            base: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.10/dist/esm',
+            multiThread: true,
+          },
+          {
+            label: 'unpkg WASM core-mt',
+            base: 'https://unpkg.com/@ffmpeg/core-mt@0.12.10/dist/esm',
+            multiThread: true,
+          },
+        ]
+      : []),
+    {label: 'same-origin WASM core', base: '/ffmpeg-core', multiThread: false},
+    {
+      label: 'jsDelivr WASM mirror',
+      base: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
+      multiThread: false,
+    },
+    {
+      label: 'unpkg WASM mirror',
+      base: 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
+      multiThread: false,
+    },
   ];
 
   loadPromise = (async () => {
@@ -186,27 +210,46 @@ export async function getFFmpegInstance(
       }
       let coreBlobUrl: string | null = null;
       let wasmBlobUrl: string | null = null;
+      let workerBlobUrl: string | null = null;
       try {
         onStatus?.(`Fetching FFmpeg WASM (${candidate.label})...`);
-        [coreBlobUrl, wasmBlobUrl] = await Promise.all([
-          fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.js`, 'js', 25000),
-          fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.wasm`, 'wasm', 35000),
-        ]);
-        onStatus?.('Initializing WebAssembly worker...');
-        await loadFfmpegWithTimeout(ffmpeg, {coreURL: coreBlobUrl, wasmURL: wasmBlobUrl}, 25000);
+        if (candidate.multiThread) {
+          [coreBlobUrl, wasmBlobUrl, workerBlobUrl] = await Promise.all([
+            fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.js`, 'js', 25000),
+            fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.wasm`, 'wasm', 35000),
+            fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.worker.js`, 'js', 25000),
+          ]);
+        } else {
+          [coreBlobUrl, wasmBlobUrl] = await Promise.all([
+            fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.js`, 'js', 25000),
+            fetchValidatedBlobUrl(`${candidate.base}/ffmpeg-core.wasm`, 'wasm', 35000),
+          ]);
+        }
+        onStatus?.(
+          candidate.multiThread
+            ? 'Initializing multi-threaded WebAssembly worker...'
+            : 'Initializing WebAssembly worker...',
+        );
+        await loadFfmpegWithTimeout(
+          ffmpeg,
+          workerBlobUrl
+            ? {coreURL: coreBlobUrl, wasmURL: wasmBlobUrl, workerURL: workerBlobUrl}
+            : {coreURL: coreBlobUrl, wasmURL: wasmBlobUrl},
+          25000,
+        );
         sharedFFmpeg = ffmpeg;
         return ffmpeg;
       } catch (err) {
         lastError = err;
         console.warn(`[UMD] FFmpeg load attempt failed (${candidate.label}):`, err);
+        if (coreBlobUrl) URL.revokeObjectURL(coreBlobUrl);
+        if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
+        if (workerBlobUrl) URL.revokeObjectURL(workerBlobUrl);
         try {
           ffmpeg.terminate();
         } catch {
           // Ignore terminate error
         }
-      } finally {
-        if (coreBlobUrl) URL.revokeObjectURL(coreBlobUrl);
-        if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
       }
     }
 

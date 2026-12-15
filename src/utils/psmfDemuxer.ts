@@ -1912,8 +1912,15 @@ export class ContinuousPsmfReader {
     const collectedAus: H264AccessUnit[] = [];
     const newAudioPieces: Array<{data: Uint8Array; pts90k: number | null}> = [];
 
-    while (pos <= raw.byteLength - 6) {
-      if (raw[pos] !== 0x00 || raw[pos + 1] !== 0x00 || raw[pos + 2] !== 0x01) {
+    const scanLimit = raw.byteLength - 6;
+    while (pos <= scanLimit) {
+      const zeroPos = raw.indexOf(0x00, pos);
+      if (zeroPos < 0 || zeroPos > scanLimit) {
+        pos = zeroPos < 0 ? Math.max(pos, raw.byteLength - 5) : zeroPos;
+        break;
+      }
+      pos = zeroPos;
+      if (raw[pos + 1] !== 0x00 || raw[pos + 2] !== 0x01) {
         pos++;
         continue;
       }

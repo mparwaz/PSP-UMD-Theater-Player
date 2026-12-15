@@ -246,19 +246,20 @@ export function TheaterPlayer({
   }, [speed]);
 
   // Lightweight non-blocking video stall recovery watchdog:
-  // If audio / currentTime advances while totalVideoFrames stays frozen for > 750ms,
-  // step past any buffered micro-gap or nudge currentTime to flush the stalled VideoDecoder.
+  // Never nudges video.currentTime += 0.001 (which flushes the hardware H.264 decoder back
+  // to the next IDR keyframe and causes periodic micro-stutters). Only recovers if
+  // stalledTicks >= 6 (1.5s) AND an actual unbuffered gap (gap > 0.12 && gap < 1.5) exists ahead.
   useEffect(() => {
     if (streamError) return;
     let lastFrames = videoRef.current?.getVideoPlaybackQuality?.()?.totalVideoFrames ?? 0;
     let lastTime = videoRef.current?.currentTime ?? 0;
-    let lastFrameAdvanceAt = performance.now();
+    let stalledTicks = 0;
     let lastRecoveryAt = 0;
 
     const timer = window.setInterval(() => {
       const video = videoRef.current;
       if (!video || video.paused || video.ended || video.readyState < 2) {
-        lastFrameAdvanceAt = performance.now();
+        stalledTicks = 0;
         lastTime = video?.currentTime ?? 0;
         if (video?.getVideoPlaybackQuality) {
           lastFrames = video.getVideoPlaybackQuality().totalVideoFrames;
@@ -279,35 +280,32 @@ export function TheaterPlayer({
       if (curFrames > lastFrames) {
         lastFrames = curFrames;
         lastTime = curTime;
-        lastFrameAdvanceAt = now;
+        stalledTicks = 0;
         return;
       }
 
-      // Only trigger when time is actively advancing (audio playing) while video frame count is frozen
+      // Only count stalled ticks while currentTime (audio) advances without new video frames
       if (curTime > lastTime + 0.05) {
-        if (now - lastFrameAdvanceAt > 750 && now - lastRecoveryAt > 1200) {
-          lastRecoveryAt = now;
-          lastFrameAdvanceAt = now;
-          let jumpedGap = false;
+        stalledTicks++;
+        if (stalledTicks >= 6 && now - lastRecoveryAt > 1500) {
           for (let i = 0; i < video.buffered.length; i++) {
             const bStart = video.buffered.start(i);
             const bEnd = video.buffered.end(i);
-            if (bStart > curTime && bStart - curTime < 2.5 && bStart + 0.01 < bEnd) {
+            const gap = bStart - curTime;
+            if (gap > 0.12 && gap < 1.5 && bStart + 0.01 < bEnd) {
+              lastRecoveryAt = now;
+              stalledTicks = 0;
               video.currentTime = bStart + 0.01;
-              jumpedGap = true;
+              if (!video.paused) {
+                void video.play().catch(() => {});
+              }
               break;
             }
-          }
-          if (!jumpedGap) {
-            video.currentTime = curTime + 0.001;
-          }
-          if (!video.paused) {
-            void video.play().catch(() => {});
           }
         }
       } else {
         lastTime = curTime;
-        lastFrameAdvanceAt = now;
+        stalledTicks = 0;
       }
     }, 250);
 

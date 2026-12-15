@@ -556,22 +556,26 @@ export class AnnexBToAccessUnitStream {
     const len = buf.byteLength;
     const completedAus: H264AccessUnit[] = [];
 
-    // Locate first start code (3- or 4-byte)
+    // Locate first start code (3- or 4-byte) using native SIMD indexOf
     let firstScPos = -1;
     let firstScLen = 0;
-    for (let i = 0; i <= len - 4; i++) {
-      if (buf[i] === 0x00 && buf[i + 1] === 0x00) {
-        if (i + 3 < len && buf[i + 2] === 0x00 && buf[i + 3] === 0x01) {
-          firstScPos = i;
+    let searchIdx = 0;
+    while (searchIdx <= len - 4) {
+      const zeroIdx = buf.indexOf(0x00, searchIdx);
+      if (zeroIdx < 0 || zeroIdx > len - 4) break;
+      if (buf[zeroIdx + 1] === 0x00) {
+        if (zeroIdx + 3 < len && buf[zeroIdx + 2] === 0x00 && buf[zeroIdx + 3] === 0x01) {
+          firstScPos = zeroIdx;
           firstScLen = 4;
           break;
         }
-        if (buf[i + 2] === 0x01) {
-          firstScPos = i;
+        if (buf[zeroIdx + 2] === 0x01) {
+          firstScPos = zeroIdx;
           firstScLen = 3;
           break;
         }
       }
+      searchIdx = zeroIdx + 1;
     }
 
     if (firstScPos < 0) {
@@ -590,9 +594,13 @@ export class AnnexBToAccessUnitStream {
     let nalStart = firstScPos + firstScLen;
     let nalScAbsOffset = this.pendingBaseOffset + firstScPos;
     let scanPos = nalStart;
+    const scanLimit = len - (isEof ? 3 : 4);
 
-    while (scanPos <= len - (isEof ? 3 : 4)) {
-      if (buf[scanPos] === 0x00 && buf[scanPos + 1] === 0x00) {
+    while (scanPos <= scanLimit) {
+      const zeroPos = buf.indexOf(0x00, scanPos);
+      if (zeroPos < 0 || zeroPos > scanLimit) break;
+      scanPos = zeroPos;
+      if (buf[scanPos + 1] === 0x00) {
         let nextScPos = -1;
         let nextScLen = 0;
         if (scanPos > nalStart && buf[scanPos - 1] === 0x00 && buf[scanPos + 2] === 0x01) {
@@ -796,6 +804,16 @@ export class AnnexBToAccessUnitStream {
   private assignTimestamps(aus: H264AccessUnit[], count: number): void {
     if (count === 0) return;
 
+    const stdSteps = [3753.75, 3750, 3600, 3003, 3000, 1800, 1501.5, 1500];
+    const snapToUmdTickStep = (cand: number): number => {
+      for (const s of stdSteps) {
+        if (Math.abs(cand - s) / s <= 0.012) {
+          return s;
+        }
+      }
+      return cand;
+    };
+
     // Refine frame step from explicit DTS anchors or adjacent sorted PTS deltas when VUI was absent
     if (!this.spsInfo?.fps) {
       const dtsAnchors: Array<{idx: number; dts: number}> = [];
@@ -814,7 +832,9 @@ export class AnnexBToAccessUnitStream {
         const frames = dtsAnchors[dtsAnchors.length - 1].idx - dtsAnchors[0].idx;
         if (frames >= 3 && span > 0) {
           const cand = span / frames;
-          if (cand >= 1400 && cand <= 6000) this.estimatedStep90k = cand;
+          if (cand >= 1400 && cand <= 6000) {
+            this.estimatedStep90k = snapToUmdTickStep(cand);
+          }
         }
       } else if (sortedPts.length >= 6) {
         sortedPts.sort((a, b) => a - b);
@@ -828,17 +848,11 @@ export class AnnexBToAccessUnitStream {
         if (deltas.length >= 3) {
           deltas.sort((a, b) => a - b);
           const median = deltas[Math.floor(deltas.length / 2)];
-          const stdSteps = [3753.75, 3750, 3600, 3003, 3000, 1800, 1501.5, 1500];
-          let snapped = median;
-          for (const s of stdSteps) {
-            if (Math.abs(median - s) / s <= 0.008) {
-              snapped = s;
-              break;
-            }
-          }
-          this.estimatedStep90k = snapped;
+          this.estimatedStep90k = snapToUmdTickStep(median);
         }
       }
+    } else {
+      this.estimatedStep90k = snapToUmdTickStep(this.estimatedStep90k);
     }
 
     const step = this.estimatedStep90k;
@@ -914,7 +928,9 @@ export class AnnexBToAccessUnitStream {
         dts = this.lastAssignedDts90k + Math.max(1, Math.round(step));
       }
       au.dts90k = dts;
-      au.pts90k = au.pesPts90k !== null ? au.pesPts90k : dts;
+      const isRefFrame = au.isIdr || au.isIntra || au.sliceType === 0 || au.sliceType === 3;
+      au.pts90k =
+        au.pesPts90k !== null ? au.pesPts90k : isRefFrame ? dts + Math.round(step) : dts;
       au.duration90k = Math.round(step);
       this.lastAssignedDts90k = dts;
     }

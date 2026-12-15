@@ -155,7 +155,7 @@ function createVideoInitSegment(
   const ds = new DataStream();
   iso.ftyp.write(ds);
   iso.moov.write(ds);
-  return {iso, initBytes: new Uint8Array(ds.buffer)};
+  return {iso, initBytes: new Uint8Array(ds.buffer, 0, ds.getPosition())};
 }
 
 function createAudioInitSegment(
@@ -191,7 +191,7 @@ function createAudioInitSegment(
   const ds = new DataStream();
   iso.ftyp.write(ds);
   iso.moov.write(ds);
-  return {iso, initBytes: new Uint8Array(ds.buffer)};
+  return {iso, initBytes: new Uint8Array(ds.buffer, 0, ds.getPosition())};
 }
 
 interface FragmentSampleInput {
@@ -1004,8 +1004,8 @@ export class ContinuousFmp4Player {
     let detectedAudioSampleRate = 44100;
     let eof = false;
 
-    for (let bootStep = 0; bootStep < 8 && !eof; bootStep++) {
-      const chunk = await reader.readNextChunk(1536 * 1024);
+    for (let bootStep = 0; bootStep < 12 && !eof; bootStep++) {
+      const chunk = await reader.readNextChunk(1024 * 1024);
       if (this.aborted || ms.readyState !== 'open') return;
 
       eof = chunk.eof;
@@ -1025,10 +1025,10 @@ export class ContinuousFmp4Player {
         rawStartupAus.push(...chunk.aus);
       }
 
-      const hasKey = rawStartupAus.some((a) => a.isIdr || (bootStep >= 2 && a.isIntra));
+      const hasKey = rawStartupAus.some((a) => a.isIdr || (bootStep >= 3 && a.isIntra));
       const hasEnoughStartupFrames = rawStartupAus.length >= 16;
       const audioReadyOrAbsent =
-        pendingAudioBlocks.length > 0 || psmfInfo.audioTracks.length === 0 || bootStep >= 3;
+        pendingAudioBlocks.length > 0 || psmfInfo.audioTracks.length === 0 || bootStep >= 4;
       if (
         latestSpsList.length > 0 &&
         latestPpsList.length > 0 &&
@@ -1066,12 +1066,9 @@ export class ContinuousFmp4Player {
     }
 
     const videoOriginDts90k = startupAus[0].dts90k;
-    let minPtsMinusDts = 0;
-    for (const au of startupAus) {
-      const diff = au.pts90k - au.dts90k;
-      if (diff < minPtsMinusDts) minPtsMinusDts = diff;
-    }
-    const videoPtsShift90k = minPtsMinusDts < 0 ? -minPtsMinusDts : 0;
+    // Signed CTS offsets are written via trun.version = 1, so zero shift prevents CTS/DTS drift
+    const videoPtsShift90k = 0;
+    let videoSampleDtsCursor90k = 0;
     // Track 1 (avc1, 90 kHz) cumulative duration cursor so every moof tfdt locks seamlessly
     // without a 1-tick gap or overlap across chunk boundaries
     let track1CumulativeDts90k = 0;
@@ -1085,12 +1082,13 @@ export class ContinuousFmp4Player {
             au.ppsList.length > 0 ? au.ppsList : latestPpsList,
           )
         : au.avccData;
-      const dts = Math.max(0, au.dts90k - videoOriginDts90k);
-      // Preserve signed CTS offsets (trun.version = 1) even if deeper B-frames appear later in the film
-      const cts = Math.max(0, au.pts90k + videoPtsShift90k - videoOriginDts90k);
+      const duration = Math.max(1, Math.round(au.duration90k));
+      const dts = videoSampleDtsCursor90k;
+      videoSampleDtsCursor90k += duration;
+      const cts = dts + clampCtsOffset90k(au.pts90k - au.dts90k);
       return {
         data: sampleData,
-        duration: Math.max(1, Math.round(au.duration90k)),
+        duration,
         dts,
         cts,
         isSync,
@@ -1240,57 +1238,152 @@ export class ContinuousFmp4Player {
         new Uint8Array(detectedAudioSampleRate === 48000 ? [0x11, 0x90] : [0x12, 0x10]))
       : null;
 
-    // Create ONE SINGLE muxed SourceBuffer (supported identically by Android Kiwi Browser & Desktop browsers)
+    // Create decoupled dual SourceBuffers on desktop (!isMobile), falling back cleanly
+    // to ONE unified muxed SourceBuffer on Android/Kiwi/mobile or if addSourceBuffer throws.
+    const isMobile =
+      typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
     const avcCodec = latestSpsInfo?.codecString ?? 'avc1.4D401E';
-    const mimeCandidates = hasAudioTrack
-      ? [
-          `video/mp4; codecs="${avcCodec}, mp4a.40.2"`,
-          'video/mp4; codecs="avc1.4D401E, mp4a.40.2"',
-          'video/mp4; codecs="avc1.640028, mp4a.40.2"',
-          'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
-        ]
-      : [
-          `video/mp4; codecs="${avcCodec}"`,
-          'video/mp4; codecs="avc1.4D401E"',
-          'video/mp4; codecs="avc1.640028"',
-          'video/mp4; codecs="avc1.42E01E"',
-        ];
-    const chosenMime =
-      mimeCandidates.find((m) => MediaSource.isTypeSupported(m)) ?? mimeCandidates[0];
-    const sb = ms.addSourceBuffer(chosenMime);
-    sb.mode = 'segments';
-    this.videoSb = sb;
-    this.audioSb = null;
+    const videoMimeCandidates = [
+      `video/mp4; codecs="${avcCodec}"`,
+      'video/mp4; codecs="avc1.4D401E"',
+      'video/mp4; codecs="avc1.640028"',
+      'video/mp4; codecs="avc1.42E01E"',
+    ];
+    const audioMimeCandidates = ['audio/mp4; codecs="mp4a.40.2"'];
 
-    const muxedInit = createMuxedInitSegment(
-      latestSpsList,
-      latestPpsList,
-      latestSpsInfo,
-      startupAus[0].duration90k,
-      audioAsc
-        ? {
-            audioSpecificConfig: audioAsc,
-            sampleRate: detectedAudioSampleRate,
-            channels: 2,
+    let useDualBuffers = false;
+    let videoSb: SourceBuffer | null = null;
+    let audioSb: SourceBuffer | null = null;
+    let muxedSb: SourceBuffer | null = null;
+
+    if (!isMobile) {
+      let candVideoSb: SourceBuffer | null = null;
+      let candAudioSb: SourceBuffer | null = null;
+      try {
+        const chosenVideoMime = videoMimeCandidates.find((m) => MediaSource.isTypeSupported(m));
+        const chosenAudioMime = hasAudioTrack
+          ? audioMimeCandidates.find((m) => MediaSource.isTypeSupported(m))
+          : undefined;
+        if (chosenVideoMime && (!hasAudioTrack || chosenAudioMime)) {
+          candVideoSb = ms.addSourceBuffer(chosenVideoMime);
+          candVideoSb.mode = 'segments';
+          if (hasAudioTrack && chosenAudioMime) {
+            candAudioSb = ms.addSourceBuffer(chosenAudioMime);
+            candAudioSb.mode = 'segments';
           }
-        : null,
-    );
-    await this.appendChunkWithQuotaRecovery(sb, muxedInit.initBytes, video);
-    if (this.aborted || ms.readyState !== 'open') return;
+          videoSb = candVideoSb;
+          audioSb = candAudioSb;
+          useDualBuffers = true;
+        }
+      } catch {
+        useDualBuffers = false;
+        try {
+          if (candVideoSb && ms.sourceBuffers.length > 0) {
+            ms.removeSourceBuffer(candVideoSb);
+          }
+        } catch {
+          // Ignore removeSourceBuffer cleanup error
+        }
+        videoSb = null;
+        audioSb = null;
+      }
+    }
+
+    let videoInit: {iso: ISOFile; initBytes: Uint8Array} | null = null;
+    let audioInit: {iso: ISOFile; initBytes: Uint8Array} | null = null;
+    let muxedInit: {iso: ISOFile; initBytes: Uint8Array} | null = null;
 
     const firstVideoSamples = startupAus.map((au, i) => toVideoSample(au, i === 0));
     const firstVideoBaseDts90k = track1CumulativeDts90k;
     for (const vs of firstVideoSamples) {
       track1CumulativeDts90k += vs.duration;
     }
-    const firstMuxedFrag = serializeMuxedFragment(
-      muxedInit.iso,
-      firstVideoSamples,
-      hasAudioTrack ? startupAudioSamples : [],
-      firstVideoBaseDts90k,
-    );
-    await this.appendChunkWithQuotaRecovery(sb, firstMuxedFrag, video);
-    if (this.aborted || ms.readyState !== 'open') return;
+
+    if (useDualBuffers && videoSb) {
+      this.videoSb = videoSb;
+      this.audioSb = audioSb;
+
+      videoInit = createVideoInitSegment(
+        latestSpsList,
+        latestPpsList,
+        latestSpsInfo,
+        startupAus[0].duration90k,
+      );
+      if (hasAudioTrack && audioSb && audioAsc) {
+        audioInit = createAudioInitSegment(audioAsc, detectedAudioSampleRate, 2);
+        await Promise.all([
+          this.appendChunkWithQuotaRecovery(videoSb, videoInit.initBytes, video),
+          this.appendChunkWithQuotaRecovery(audioSb, audioInit.initBytes, video),
+        ]);
+      } else {
+        await this.appendChunkWithQuotaRecovery(videoSb, videoInit.initBytes, video);
+      }
+      if (this.aborted || ms.readyState !== 'open') return;
+
+      const firstVideoFrag = serializeMediaFragment(
+        videoInit.iso,
+        1,
+        firstVideoSamples,
+        true,
+        firstVideoBaseDts90k,
+      );
+      if (hasAudioTrack && audioSb && audioInit && startupAudioSamples.length > 0) {
+        const firstAudioFrag = serializeMediaFragment(
+          audioInit.iso,
+          1,
+          startupAudioSamples,
+          false,
+        );
+        await Promise.all([
+          this.appendChunkWithQuotaRecovery(videoSb, firstVideoFrag, video),
+          this.appendChunkWithQuotaRecovery(audioSb, firstAudioFrag, video),
+        ]);
+      } else {
+        await this.appendChunkWithQuotaRecovery(videoSb, firstVideoFrag, video);
+      }
+      if (this.aborted || ms.readyState !== 'open') return;
+    } else {
+      const mimeCandidates = hasAudioTrack
+        ? [
+            `video/mp4; codecs="${avcCodec}, mp4a.40.2"`,
+            'video/mp4; codecs="avc1.4D401E, mp4a.40.2"',
+            'video/mp4; codecs="avc1.640028, mp4a.40.2"',
+            'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+          ]
+        : videoMimeCandidates;
+      const chosenMime =
+        mimeCandidates.find((m) => MediaSource.isTypeSupported(m)) ?? mimeCandidates[0];
+      const sb = ms.addSourceBuffer(chosenMime);
+      sb.mode = 'segments';
+      muxedSb = sb;
+      this.videoSb = sb;
+      this.audioSb = null;
+
+      muxedInit = createMuxedInitSegment(
+        latestSpsList,
+        latestPpsList,
+        latestSpsInfo,
+        startupAus[0].duration90k,
+        audioAsc
+          ? {
+              audioSpecificConfig: audioAsc,
+              sampleRate: detectedAudioSampleRate,
+              channels: 2,
+            }
+          : null,
+      );
+      await this.appendChunkWithQuotaRecovery(sb, muxedInit.initBytes, video);
+      if (this.aborted || ms.readyState !== 'open') return;
+
+      const firstMuxedFrag = serializeMuxedFragment(
+        muxedInit.iso,
+        firstVideoSamples,
+        hasAudioTrack ? startupAudioSamples : [],
+        firstVideoBaseDts90k,
+      );
+      await this.appendChunkWithQuotaRecovery(sb, firstMuxedFrag, video);
+      if (this.aborted || ms.readyState !== 'open') return;
+    }
 
     // Align initial currentTime cleanly to buffered range so video starts immediately
     this.snapToBufferedStart(video);
@@ -1309,27 +1402,30 @@ export class ContinuousFmp4Player {
     options.onBufferingChange?.(false);
     options.onFirstFrameReady?.();
 
-    // Continuous background streaming loop using small 1.5 MB chunks so mobile CPUs never stall
+    const activeVideoSb = useDualBuffers ? videoSb! : muxedSb!;
+    let audioAppendChain: Promise<void> = Promise.resolve();
+
+    // Continuous background streaming loop using 1 MB chunks (<15ms read+parse cycle)
     while (!this.aborted && !eof && ms.readyState === 'open') {
       while (
         !this.aborted &&
         ms.readyState === 'open' &&
-        sb.buffered.length > 0 &&
-        sb.buffered.end(sb.buffered.length - 1) - video.currentTime > 20
+        activeVideoSb.buffered.length > 0 &&
+        activeVideoSb.buffered.end(activeVideoSb.buffered.length - 1) - video.currentTime > 20
       ) {
         await new Promise((r) => setTimeout(r, 150));
       }
       if (this.aborted || ms.readyState !== 'open') break;
 
-      const chunk = await reader.readNextChunk(1536 * 1024);
+      const chunk = await reader.readNextChunk(1024 * 1024);
       if (this.aborted || ms.readyState !== 'open') break;
       eof = chunk.eof;
 
-      // Evict old history > 15s behind playhead to stay safely under Android mobile MSE quota
+      // Evict old history > 15s behind playhead to stay safely under MSE quota
       if (video.currentTime > 24) {
         const removeEnd = Math.floor(video.currentTime - 15);
-        if (sb.buffered.length > 0 && sb.buffered.start(0) < removeEnd - 2) {
-          await this.removeRange(sb, 0, removeEnd);
+        if (activeVideoSb.buffered.length > 0 && activeVideoSb.buffered.start(0) < removeEnd - 2) {
+          await this.removeRange(activeVideoSb, 0, removeEnd);
         }
         if (this.aborted || ms.readyState !== 'open') break;
       }
@@ -1337,46 +1433,132 @@ export class ContinuousFmp4Player {
       const vSamples =
         chunk.aus.length > 0 ? chunk.aus.map((au) => toVideoSample(au, false)) : [];
 
-      let aSamples: FragmentSampleInput[] = [];
-      if (hasAudioTrack && chunk.audioEa3 && chunk.audioFrameCount > 0) {
-        aSamples = await encodeAudioBlocksToSamples(
-          [
-            {
+      if (useDualBuffers && videoInit && videoSb) {
+        if (vSamples.length > 0) {
+          const chunkVideoBaseDts90k = track1CumulativeDts90k;
+          for (const vs of vSamples) {
+            track1CumulativeDts90k += vs.duration;
+          }
+          const videoFrag = serializeMediaFragment(
+            videoInit.iso,
+            1,
+            vSamples,
+            true,
+            chunkVideoBaseDts90k,
+          );
+          await this.appendChunkWithQuotaRecovery(videoSb, videoFrag, video);
+        }
+
+        if (hasAudioTrack && audioSb && audioInit) {
+          if (chunk.audioEa3 && chunk.audioFrameCount > 0) {
+            const audioBlock = {
               ea3Bytes: chunk.audioEa3,
               frameCount: chunk.audioFrameCount,
               firstPts90k: chunk.firstAudioPts90k,
               sampleRate: chunk.audioSampleRate,
-            },
-          ],
-          eof,
-        );
-      } else if (hasAudioTrack && eof && audioState.pipe) {
-        const tailAac = await audioState.pipe.flush();
-        for (const s of tailAac) {
-          const dts = audioState.sampleCursor;
-          audioState.sampleCursor += s.duration;
-          aSamples.push({data: s.data, duration: s.duration, dts, cts: dts, isSync: true});
+            };
+            const isChunkEof = eof;
+            const targetAudioSb = audioSb;
+            const targetAudioIso = audioInit.iso;
+            audioAppendChain = audioAppendChain
+              .then(async () => {
+                if (this.aborted || ms.readyState !== 'open') return;
+                if (video.currentTime > 24) {
+                  const removeEnd = Math.floor(video.currentTime - 15);
+                  if (
+                    targetAudioSb.buffered.length > 0 &&
+                    targetAudioSb.buffered.start(0) < removeEnd - 2
+                  ) {
+                    await this.removeRange(targetAudioSb, 0, removeEnd);
+                  }
+                  if (this.aborted || ms.readyState !== 'open') return;
+                }
+                const aSamples = await encodeAudioBlocksToSamples([audioBlock], isChunkEof);
+                if (this.aborted || ms.readyState !== 'open' || aSamples.length === 0) return;
+                const audioFrag = serializeMediaFragment(targetAudioIso, 1, aSamples, false);
+                await this.appendChunkWithQuotaRecovery(targetAudioSb, audioFrag, video);
+              })
+              .catch((err) => {
+                if (!this.aborted) {
+                  console.warn('[UMD] Concurrent audio pipeline error:', err);
+                }
+              });
+          } else if (eof && audioState.pipe) {
+            const targetAudioSb = audioSb;
+            const targetAudioIso = audioInit.iso;
+            const pipeRef = audioState.pipe;
+            audioAppendChain = audioAppendChain
+              .then(async () => {
+                if (this.aborted || ms.readyState !== 'open') return;
+                const tailAac = await pipeRef.flush();
+                if (this.aborted || ms.readyState !== 'open' || tailAac.length === 0) return;
+                const aSamples: FragmentSampleInput[] = [];
+                for (const s of tailAac) {
+                  const dts = audioState.sampleCursor;
+                  audioState.sampleCursor += s.duration;
+                  aSamples.push({data: s.data, duration: s.duration, dts, cts: dts, isSync: true});
+                }
+                const audioFrag = serializeMediaFragment(targetAudioIso, 1, aSamples, false);
+                await this.appendChunkWithQuotaRecovery(targetAudioSb, audioFrag, video);
+              })
+              .catch((err) => {
+                if (!this.aborted) {
+                  console.warn('[UMD] Concurrent audio flush error:', err);
+                }
+              });
+          }
         }
-      }
+      } else if (muxedInit && muxedSb) {
+        let aSamples: FragmentSampleInput[] = [];
+        if (hasAudioTrack && chunk.audioEa3 && chunk.audioFrameCount > 0) {
+          aSamples = await encodeAudioBlocksToSamples(
+            [
+              {
+                ea3Bytes: chunk.audioEa3,
+                frameCount: chunk.audioFrameCount,
+                firstPts90k: chunk.firstAudioPts90k,
+                sampleRate: chunk.audioSampleRate,
+              },
+            ],
+            eof,
+          );
+        } else if (hasAudioTrack && eof && audioState.pipe) {
+          const tailAac = await audioState.pipe.flush();
+          for (const s of tailAac) {
+            const dts = audioState.sampleCursor;
+            audioState.sampleCursor += s.duration;
+            aSamples.push({data: s.data, duration: s.duration, dts, cts: dts, isSync: true});
+          }
+        }
 
-      if (vSamples.length > 0 || aSamples.length > 0) {
-        const chunkVideoBaseDts90k = track1CumulativeDts90k;
-        for (const vs of vSamples) {
-          track1CumulativeDts90k += vs.duration;
+        if (vSamples.length > 0 || aSamples.length > 0) {
+          const chunkVideoBaseDts90k = track1CumulativeDts90k;
+          for (const vs of vSamples) {
+            track1CumulativeDts90k += vs.duration;
+          }
+          const frag = serializeMuxedFragment(
+            muxedInit.iso,
+            vSamples,
+            aSamples,
+            vSamples.length > 0 ? chunkVideoBaseDts90k : undefined,
+          );
+          await this.appendChunkWithQuotaRecovery(muxedSb, frag, video);
         }
-        const frag = serializeMuxedFragment(
-          muxedInit.iso,
-          vSamples,
-          aSamples,
-          vSamples.length > 0 ? chunkVideoBaseDts90k : undefined,
-        );
-        await this.appendChunkWithQuotaRecovery(sb, frag, video);
       }
 
       this.bridgeBufferGap(video);
     }
 
-    if (!this.aborted && ms.readyState === 'open' && !sb.updating) {
+    if (useDualBuffers) {
+      await audioAppendChain;
+    }
+
+    if (
+      !this.aborted &&
+      ms.readyState === 'open' &&
+      !activeVideoSb.updating &&
+      (!audioSb || !audioSb.updating)
+    ) {
       try {
         ms.endOfStream();
       } catch {
