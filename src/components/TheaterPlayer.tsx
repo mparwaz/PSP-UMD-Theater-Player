@@ -158,6 +158,7 @@ export function TheaterPlayer({
       }
 
       setStreamError(null);
+      setIsPlaying(true);
       setIsBuffering(true);
       setStreamOriginSec(seekSec);
       setCurrentTimeSec(seekSec);
@@ -183,8 +184,14 @@ export function TheaterPlayer({
             video.playbackRate = speed;
             void video
               .play()
-              .then(() => setIsPlaying(true))
-              .catch(() => setIsPlaying(false));
+              .then(() => {
+                setIsPlaying(true);
+                setIsBuffering(false);
+              })
+              .catch(() => {
+                setIsPlaying(false);
+                setIsBuffering(false);
+              });
           },
         });
       } catch (err) {
@@ -410,9 +417,21 @@ export function TheaterPlayer({
         ref={videoRef}
         playsInline
         className={videoSizeClass}
-        onWaiting={() => setIsBuffering(true)}
+        onWaiting={() => {
+          const v = videoRef.current;
+          if (v && !v.paused && v.readyState < 3) {
+            setIsBuffering(true);
+          }
+        }}
         onPlaying={() => setIsBuffering(false)}
         onCanPlay={() => setIsBuffering(false)}
+        onCanPlayThrough={() => setIsBuffering(false)}
+        onLoadedData={() => {
+          if ((videoRef.current?.readyState ?? 0) >= 2) {
+            setIsBuffering(false);
+          }
+        }}
+        onSeeked={() => setIsBuffering(false)}
         onError={() => {
           const mediaErr = videoRef.current?.error;
           if (!mediaErr || !videoRef.current?.getAttribute('src')) return;
@@ -441,7 +460,7 @@ export function TheaterPlayer({
       />
 
       {/* Buffering Spinner */}
-      {isBuffering && !streamError && (
+      {isBuffering && !streamError && isPlaying && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/40">
           <div className="flex flex-col items-center gap-3 px-6 py-4 rounded-xl bg-zinc-950/85 border border-white/15">
             <Loader2 className="w-7 h-7 text-sky-400 animate-spin" />

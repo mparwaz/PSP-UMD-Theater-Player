@@ -847,7 +847,7 @@ export class MseStreamController {
     video.addEventListener('waiting', handleGapCheck);
     video.addEventListener('timeupdate', handleGapCheck);
 
-    await this.appendChunk(sb, firstResult.bytes);
+    await this.appendChunkWithQuotaRecovery(sb, firstResult.bytes, video);
     if (this.aborted || ms.readyState !== 'open') return;
     this.bridgeBufferGap(video);
 
@@ -911,7 +911,7 @@ export class MseStreamController {
           sb.timestampOffset = timelineOffsetSec;
         }
 
-        await this.appendChunk(sb, chunk.bytes);
+        await this.appendChunkWithQuotaRecovery(sb, chunk.bytes, video);
         this.bridgeBufferGap(video);
       }
 
@@ -972,6 +972,31 @@ export class MseStreamController {
         done();
       }
     });
+  }
+
+  private async appendChunkWithQuotaRecovery(
+    sb: SourceBuffer,
+    data: Uint8Array,
+    video: HTMLVideoElement,
+  ): Promise<void> {
+    if (data.byteLength === 0 || this.aborted) return;
+    try {
+      await this.appendChunk(sb, data);
+    } catch (err) {
+      const isQuota =
+        err instanceof DOMException &&
+        (err.name === 'QuotaExceededError' || err.code === 22);
+      if (!isQuota || this.aborted || sb.buffered.length === 0) {
+        throw err;
+      }
+      const evictEnd = Math.max(sb.buffered.start(0) + 1, Math.floor(video.currentTime - 5));
+      if (evictEnd > sb.buffered.start(0)) {
+        await this.removeRange(sb, 0, evictEnd);
+      }
+      if (!this.aborted) {
+        await this.appendChunk(sb, data);
+      }
+    }
   }
 
   private appendChunk(sb: SourceBuffer, data: Uint8Array): Promise<void> {
