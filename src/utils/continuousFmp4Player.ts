@@ -1066,8 +1066,16 @@ export class ContinuousFmp4Player {
     }
 
     const videoOriginDts90k = startupAus[0].dts90k;
-    // Signed CTS offsets are written via trun.version = 1, so zero shift prevents CTS/DTS drift
-    const videoPtsShift90k = 0;
+    // Only shift CTS forward if any startup sample would otherwise have a negative presentation
+    // timestamp (prevents Math.max(0, ...) CTS=0 collisions and keeps trun offsets consistent).
+    let probeDts90k = 0;
+    let minStartupCts90k = 0;
+    for (const au of startupAus) {
+      const sampleCts = probeDts90k + clampCtsOffset90k(au.pts90k - au.dts90k);
+      if (sampleCts < minStartupCts90k) minStartupCts90k = sampleCts;
+      probeDts90k += Math.max(1, Math.round(au.duration90k));
+    }
+    const videoPtsShift90k = minStartupCts90k < 0 ? -minStartupCts90k : 0;
     let videoSampleDtsCursor90k = 0;
     // Track 1 (avc1, 90 kHz) cumulative duration cursor so every moof tfdt locks seamlessly
     // without a 1-tick gap or overlap across chunk boundaries
@@ -1085,7 +1093,8 @@ export class ContinuousFmp4Player {
       const duration = Math.max(1, Math.round(au.duration90k));
       const dts = videoSampleDtsCursor90k;
       videoSampleDtsCursor90k += duration;
-      const cts = dts + clampCtsOffset90k(au.pts90k - au.dts90k);
+      const reorderDelta90k = clampCtsOffset90k(au.pts90k - au.dts90k);
+      const cts = Math.max(0, dts + reorderDelta90k + videoPtsShift90k);
       return {
         data: sampleData,
         duration,
@@ -1342,6 +1351,7 @@ export class ContinuousFmp4Player {
         await this.appendChunkWithQuotaRecovery(videoSb, firstVideoFrag, video);
       }
       if (this.aborted || ms.readyState !== 'open') return;
+      this.snapToBufferedStart(video);
     } else {
       const mimeCandidates = hasAudioTrack
         ? [
@@ -1383,10 +1393,8 @@ export class ContinuousFmp4Player {
       );
       await this.appendChunkWithQuotaRecovery(sb, firstMuxedFrag, video);
       if (this.aborted || ms.readyState !== 'open') return;
+      this.snapToBufferedStart(video);
     }
-
-    // Align initial currentTime cleanly to buffered range so video starts immediately
-    this.snapToBufferedStart(video);
 
     const handleGapCheck = () => {
       if (this.aborted) return;
@@ -1598,7 +1606,7 @@ export class ContinuousFmp4Player {
     const aStart =
       this.audioSb && this.audioSb.buffered.length > 0 ? this.audioSb.buffered.start(0) : 0;
     const startTarget = Math.max(vStart, aStart);
-    if (startTarget > 0.005 && startTarget < 2.0 && video.currentTime < startTarget) {
+    if (startTarget > 0.001 && startTarget < 4.0 && video.currentTime < startTarget) {
       video.currentTime = startTarget + 0.004;
     }
   }
